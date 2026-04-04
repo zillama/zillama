@@ -380,16 +380,16 @@ pub fn getPhysicalDevice(idx: usize) ?vk.PhysicalDevice {
 /// Deinitialize the Vulkan instance
 pub fn instanceDeinit() void {
     if (vk_instance) |*inst| {
-        // Clean up all cached devices first
-        device_mod.deinitAllDevices(inst.allocator);
-        vendored_shaders.deinitGlobalVendoredShaders();
-
-        // Clean up global buffer caches
+        // Global transfer caches retain VkDevice pointers/handles during teardown,
+        // so release them before device_mod.deinitAllDevices invalidates device state.
         const buffer = @import("../memory/buffer.zig");
         buffer.deinitGlobalPipelinedWriteCache();
         buffer.deinitGlobalPipelinedCopyCache();
         buffer.deinitGlobalSyncTransferCache();
         buffer.deinitGlobalSyncStagingCache();
+
+        device_mod.deinitAllDevices(inst.allocator);
+        vendored_shaders.deinitGlobalVendoredShaders();
 
         if (inst.vki) |vki| {
             if (inst.instance != .null_handle) {
