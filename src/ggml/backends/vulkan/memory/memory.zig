@@ -144,7 +144,8 @@ pub fn findMemoryProperties(
 //   1. prefer_host_memory: HostVisible+Coherent -> DeviceLocal
 //   2. uma (integrated): DeviceLocal -> HostVisible+Coherent
 //   3. disable_host_visible_vidmem: DeviceLocal only (or with sysmem fallback)
-//   4. default (discrete with rebar): DeviceLocal+HostVisible -> DeviceLocal -> HostVisible
+//   4. default (discrete with rebar): DeviceLocal+HostVisible -> DeviceLocal
+//      optional sysmem fallback adds HostVisible+Coherent as the last choice
 pub const MemoryAllocationStrategy = struct {
     flags: [4]MemoryPropertyFlags, // Up to 4 fallback options
     count: usize = 0,
@@ -345,11 +346,23 @@ test "buildDeviceMemoryStrategy" {
         .allow_sysmem_fallback = false,
     };
     const discrete_strategy = buildDeviceMemoryStrategy(&discrete_caps);
-    try std.testing.expectEqual(@as(usize, 3), discrete_strategy.count);
+    try std.testing.expectEqual(@as(usize, 2), discrete_strategy.count);
     try std.testing.expect(discrete_strategy.flags[0].device_local_bit);
     try std.testing.expect(discrete_strategy.flags[0].host_visible_bit);
-    try std.testing.expect(discrete_strategy.flags[2].host_visible_bit);
-    try std.testing.expect(discrete_strategy.flags[2].host_coherent_bit);
+    try std.testing.expect(discrete_strategy.flags[1].device_local_bit);
+    try std.testing.expect(!discrete_strategy.flags[1].host_visible_bit);
+
+    // Test discrete GPU with explicit system memory fallback enabled
+    var discrete_fallback_caps = DeviceMemoryCapabilities{
+        .uma = false,
+        .prefer_host_memory = false,
+        .disable_host_visible_vidmem = false,
+        .allow_sysmem_fallback = true,
+    };
+    const discrete_fallback_strategy = buildDeviceMemoryStrategy(&discrete_fallback_caps);
+    try std.testing.expectEqual(@as(usize, 3), discrete_fallback_strategy.count);
+    try std.testing.expect(discrete_fallback_strategy.flags[2].host_visible_bit);
+    try std.testing.expect(discrete_fallback_strategy.flags[2].host_coherent_bit);
 
     // Test UMA (integrated GPU)
     var uma_caps = DeviceMemoryCapabilities{

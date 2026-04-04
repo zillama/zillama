@@ -180,20 +180,14 @@ pub fn dispatchGetRows(
         std.debug.print("[GET_ROWS_LOOKUP] src_type={s} dst_type={s}\n", .{
             @tagName(s0.type_), @tagName(dst.type_),
         });
-        std.debug.print("[GET_ROWS_DISPATCH] Dispatching with elements=[{}, {}, {}]\n", .{
-            elements[0], elements[1], elements[2]
-        });
+        std.debug.print("[GET_ROWS_DISPATCH] Dispatching with elements=[{}, {}, {}]\n", .{ elements[0], elements[1], elements[2] });
 
         // Calculate where columns 1 and 3 should be written
         const n_embd: u64 = @intCast(dst.dims[0]);
         const col1_elem_offset = 1 * n_embd;
         const col3_elem_offset = 3 * n_embd;
-        std.debug.print("[GET_ROWS_OFFSETS] Column 1 should write at element offset {} (byte {})\n", .{
-            col1_elem_offset, col1_elem_offset * 4
-        });
-        std.debug.print("[GET_ROWS_OFFSETS] Column 3 should write at element offset {} (byte {})\n", .{
-            col3_elem_offset, col3_elem_offset * 4
-        });
+        std.debug.print("[GET_ROWS_OFFSETS] Column 1 should write at element offset {} (byte {})\n", .{ col1_elem_offset, col1_elem_offset * 4 });
+        std.debug.print("[GET_ROWS_OFFSETS] Column 3 should write at element offset {} (byte {})\n", .{ col3_elem_offset, col3_elem_offset * 4 });
     }
 
     const pip = getPipelineForGetRows(ctx, toVkType(s0.type_), toVkType(dst.type_)) orelse {
@@ -971,25 +965,19 @@ test "dispatchGetRows basic" {
     // Create embedding table [4, 3] (4-dim embeddings, 3 rows)
     const table = ggml.ggml_new_tensor_2d(ctx.ggml_ctx, .F32, 4, 3);
 
-    // Initialize table:
-    // Row 0: [1, 2, 3, 4]
-    // Row 1: [5, 6, 7, 8]
-    // Row 2: [9, 10, 11, 12]
-    const table_data = @as([*]f32, @ptrCast(@alignCast(table.data)));
-    for (0..3) |row| {
-        for (0..4) |col| {
-            table_data[row * 4 + col] = @as(f32, @floatFromInt(row * 4 + col + 1));
-        }
-    }
+    var table_host = [_]f32{ 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0 };
+    table.data = @ptrCast(table_host[0..].ptr);
+    _ = try ctx.buf_ctx.allocateAndUpload(table);
 
     // Create indices tensor [2] - get rows 0 and 2
     const indices = ggml.ggml_new_tensor_1d(ctx.ggml_ctx, .I32, 2);
-    const indices_data = @as([*]i32, @ptrCast(@alignCast(indices.data)));
-    indices_data[0] = 0;
-    indices_data[1] = 2;
+    var indices_host = [_]i32{ 0, 2 };
+    indices.data = @ptrCast(indices_host[0..].ptr);
+    _ = try ctx.buf_ctx.allocateAndUpload(indices);
 
     // Get rows
     const output = ggml.ggml_get_rows(ctx.ggml_ctx, table, indices);
+    _ = try ctx.buf_ctx.allocateForTensor(output);
 
     try ctx.executeGraph(output);
 
@@ -1021,20 +1009,24 @@ test "dispatchGetRows single" {
     // Create embedding table [8, 4] (8-dim embeddings, 4 rows)
     const table = ggml.ggml_new_tensor_2d(ctx.ggml_ctx, .F32, 8, 4);
 
-    const table_data = @as([*]f32, @ptrCast(@alignCast(table.data)));
+    var table_host: [32]f32 = undefined;
     for (0..4) |row| {
         for (0..8) |col| {
             // Each row has distinct values
-            table_data[row * 8 + col] = @as(f32, @floatFromInt(row * 100 + col));
+            table_host[row * 8 + col] = @as(f32, @floatFromInt(row * 100 + col));
         }
     }
+    table.data = @ptrCast(table_host[0..].ptr);
+    _ = try ctx.buf_ctx.allocateAndUpload(table);
 
     // Create single index tensor
     const indices = ggml.ggml_new_tensor_1d(ctx.ggml_ctx, .I32, 1);
-    const indices_data = @as([*]i32, @ptrCast(@alignCast(indices.data)));
-    indices_data[0] = 2; // Get row 2
+    var indices_host = [_]i32{2};
+    indices.data = @ptrCast(indices_host[0..].ptr);
+    _ = try ctx.buf_ctx.allocateAndUpload(indices);
 
     const output = ggml.ggml_get_rows(ctx.ggml_ctx, table, indices);
+    _ = try ctx.buf_ctx.allocateForTensor(output);
 
     try ctx.executeGraph(output);
 
@@ -1064,26 +1056,18 @@ test "dispatchGetRows duplicates" {
     // Create simple table [2, 3] (2-dim embeddings, 3 rows)
     const table = ggml.ggml_new_tensor_2d(ctx.ggml_ctx, .F32, 2, 3);
 
-    const table_data = @as([*]f32, @ptrCast(@alignCast(table.data)));
-    // Row 0: [1, 2]
-    table_data[0] = 1.0;
-    table_data[1] = 2.0;
-    // Row 1: [3, 4]
-    table_data[2] = 3.0;
-    table_data[3] = 4.0;
-    // Row 2: [5, 6]
-    table_data[4] = 5.0;
-    table_data[5] = 6.0;
+    var table_host = [_]f32{ 1.0, 2.0, 3.0, 4.0, 5.0, 6.0 };
+    table.data = @ptrCast(table_host[0..].ptr);
+    _ = try ctx.buf_ctx.allocateAndUpload(table);
 
     // Indices with duplicates: [1, 0, 1, 2]
     const indices = ggml.ggml_new_tensor_1d(ctx.ggml_ctx, .I32, 4);
-    const indices_data = @as([*]i32, @ptrCast(@alignCast(indices.data)));
-    indices_data[0] = 1;
-    indices_data[1] = 0;
-    indices_data[2] = 1;
-    indices_data[3] = 2;
+    var indices_host = [_]i32{ 1, 0, 1, 2 };
+    indices.data = @ptrCast(indices_host[0..].ptr);
+    _ = try ctx.buf_ctx.allocateAndUpload(indices);
 
     const output = ggml.ggml_get_rows(ctx.ggml_ctx, table, indices);
+    _ = try ctx.buf_ctx.allocateForTensor(output);
 
     try ctx.executeGraph(output);
 
@@ -1114,33 +1098,26 @@ test "dispatchSetRows basic" {
     // Create source data [4, 2] (4-dim vectors, 2 rows to write)
     const src = ggml.ggml_new_tensor_2d(ctx.ggml_ctx, .F32, 4, 2);
 
-    const src_data = @as([*]f32, @ptrCast(@alignCast(src.data)));
-    // Row 0: [10, 20, 30, 40]
-    src_data[0] = 10.0;
-    src_data[1] = 20.0;
-    src_data[2] = 30.0;
-    src_data[3] = 40.0;
-    // Row 1: [50, 60, 70, 80]
-    src_data[4] = 50.0;
-    src_data[5] = 60.0;
-    src_data[6] = 70.0;
-    src_data[7] = 80.0;
+    var src_host = [_]f32{ 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0 };
+    src.data = @ptrCast(src_host[0..].ptr);
+    _ = try ctx.buf_ctx.allocateAndUpload(src);
 
     // Create destination tensor [4, 5] (4-dim vectors, 5 rows)
     const dst = ggml.ggml_new_tensor_2d(ctx.ggml_ctx, .F32, 4, 5);
 
-    // Initialize destination with zeros
-    const dst_data = @as([*]f32, @ptrCast(@alignCast(dst.data)));
-    @memset(dst_data[0..20], 0.0);
+    var dst_host = [_]f32{0.0} ** 20;
+    dst.data = @ptrCast(dst_host[0..].ptr);
+    _ = try ctx.buf_ctx.allocateAndUpload(dst);
 
     // Create indices: write to rows 1 and 3
     const indices = ggml.ggml_new_tensor_1d(ctx.ggml_ctx, .I32, 2);
-    const indices_data = @as([*]i32, @ptrCast(@alignCast(indices.data)));
-    indices_data[0] = 1;
-    indices_data[1] = 3;
+    var indices_host = [_]i32{ 1, 3 };
+    indices.data = @ptrCast(indices_host[0..].ptr);
+    _ = try ctx.buf_ctx.allocateAndUpload(indices);
 
     // Set rows
-    const output = ggml.ggml_set_rows(ctx.ggml_ctx, src, dst, indices);
+    const output = ggml.ggml_set_rows(ctx.ggml_ctx, dst, src, indices);
+    _ = try ctx.buf_ctx.allocateForTensor(output);
 
     try ctx.executeGraph(output);
 
@@ -1154,11 +1131,11 @@ test "dispatchSetRows basic" {
     // Row 3: [50, 60, 70, 80]
     // Row 4: [0, 0, 0, 0]
     const expected = [_]f32{
-        0.0,  0.0,  0.0,  0.0,  // row 0
+        0.0, 0.0, 0.0, 0.0, // row 0
         10.0, 20.0, 30.0, 40.0, // row 1
-        0.0,  0.0,  0.0,  0.0,  // row 2
+        0.0, 0.0, 0.0, 0.0, // row 2
         50.0, 60.0, 70.0, 80.0, // row 3
-        0.0,  0.0,  0.0,  0.0, // row 4
+        0.0, 0.0, 0.0, 0.0, // row 4
     };
     for (expected, 0..) |exp, i| {
         const diff = @abs(result[i] - exp);
@@ -1181,24 +1158,25 @@ test "dispatchSetRows single" {
     // Create source data [3, 1] (3-dim vector, 1 row)
     const src = ggml.ggml_new_tensor_2d(ctx.ggml_ctx, .F32, 3, 1);
 
-    const src_data = @as([*]f32, @ptrCast(@alignCast(src.data)));
-    src_data[0] = 100.0;
-    src_data[1] = 200.0;
-    src_data[2] = 300.0;
+    var src_host = [_]f32{ 100.0, 200.0, 300.0 };
+    src.data = @ptrCast(src_host[0..].ptr);
+    _ = try ctx.buf_ctx.allocateAndUpload(src);
 
     // Create destination [3, 4]
     const dst = ggml.ggml_new_tensor_2d(ctx.ggml_ctx, .F32, 3, 4);
 
-    // Initialize with -1 to verify only target row changes
-    const dst_data = @as([*]f32, @ptrCast(@alignCast(dst.data)));
-    @memset(dst_data[0..12], -1.0);
+    var dst_host = [_]f32{-1.0} ** 12;
+    dst.data = @ptrCast(dst_host[0..].ptr);
+    _ = try ctx.buf_ctx.allocateAndUpload(dst);
 
     // Write to row 2
     const indices = ggml.ggml_new_tensor_1d(ctx.ggml_ctx, .I32, 1);
-    const indices_data = @as([*]i32, @ptrCast(@alignCast(indices.data)));
-    indices_data[0] = 2;
+    var indices_host = [_]i32{2};
+    indices.data = @ptrCast(indices_host[0..].ptr);
+    _ = try ctx.buf_ctx.allocateAndUpload(indices);
 
-    const output = ggml.ggml_set_rows(ctx.ggml_ctx, src, dst, indices);
+    const output = ggml.ggml_set_rows(ctx.ggml_ctx, dst, src, indices);
+    _ = try ctx.buf_ctx.allocateForTensor(output);
 
     try ctx.executeGraph(output);
 

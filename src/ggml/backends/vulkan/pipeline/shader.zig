@@ -549,16 +549,16 @@ test "ShaderData validation" {
         .data = &valid_spv,
         .entrypoint = "main",
     };
-    try std.testing.expect(valid_shader.isValidSpirV());
+    try valid_shader.isValidSpirV();
 
-    // Invalid magic number
+    // Invalid/truncated SPIR-V blob
     const invalid_spv = [_]u8{ 0x00, 0x00, 0x00, 0x00 };
     const invalid_shader = ShaderData{
         .name = "test",
         .data = &invalid_spv,
         .entrypoint = "main",
     };
-    try std.testing.expect(!invalid_shader.isValidSpirV());
+    try std.testing.expectError(error.TooShort, invalid_shader.isValidSpirV());
 }
 
 test "PipelineVariant selection" {

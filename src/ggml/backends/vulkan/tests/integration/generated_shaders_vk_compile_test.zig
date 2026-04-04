@@ -98,7 +98,7 @@ test "generated shaders: Vulkan module + pipeline creation" {
         };
 
         // 1) Structural SPIR-V validation.
-        try std.testing.expect(shader_data.isValidSpirV());
+        try shader_data.isValidSpirV();
 
         // 2) vkCreateShaderModule acceptance.
         const spv = try bytesAsU32Slice(allocator, bytes);

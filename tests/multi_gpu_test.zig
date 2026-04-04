@@ -167,6 +167,7 @@ test "multi_gpu: backend_init_first_device" {
         std.debug.print("⚠️  Vulkan not available: {any}\n\n", .{err});
         return error.SkipZigTest;
     };
+    defer vulkan.buffer_context.deinitGlobalContext(allocator);
     defer instance_mod.instanceDeinit();
 
     const device_count = instance_mod.getDeviceCount();
@@ -211,6 +212,7 @@ test "multi_gpu: backend_init_all_devices" {
         std.debug.print("⚠️  Vulkan not available: {any}\n\n", .{err});
         return error.SkipZigTest;
     };
+    defer vulkan.buffer_context.deinitGlobalContext(allocator);
     defer instance_mod.instanceDeinit();
 
     const device_count = instance_mod.getDeviceCount();
