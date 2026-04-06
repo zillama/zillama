@@ -1,17 +1,13 @@
-// Fusion Shader Correctness and Performance Tests
+// CPU fusion reference and benchmark tests.
 //
-// Tests for fusion shader implementations including:
-// - Multi-add fusion (2-8 inputs)
-// - RMS normalization fusion
-// - ROPE fusion
-// - ROPE+SET_ROWS fusion
-// - MATMUL+BIAS fusion
-//
-// Each test validates both correctness (fused vs unfused) and performance
+// The "correctness" sections in this file compare alternative CPU loop
+// formulations and do not execute backend shader implementations. Treat this
+// file as benchmark/reference coverage, not as backend execution validation.
 
 const std = @import("std");
 const testing = std.testing;
 const ggml = @import("ggml");
+const Timer = @import("time_compat").Timer;
 
 // Test configuration
 const TEST_TOLERANCE: f32 = 1e-5;
@@ -162,7 +158,7 @@ test "fusion: multi_add_8 performance" {
     }
 
     // Benchmark unfused (8 separate passes)
-    var timer = try std.time.Timer.start();
+    var timer = try Timer.start();
     for (0..BENCHMARK_ITERATIONS) |_| {
         @memcpy(result, inputs[0]);
         for (1..num_inputs) |idx| {
@@ -277,7 +273,7 @@ test "fusion: rms_norm_mul performance" {
         scale[i] = random.float(f32) + 0.5;
     }
 
-    var timer = try std.time.Timer.start();
+    var timer = try Timer.start();
     for (0..BENCHMARK_ITERATIONS) |_| {
         var sum_sq: f32 = 0.0;
         for (input) |v| sum_sq += v * v;
@@ -623,7 +619,7 @@ test "fusion: matmul_bias performance" {
     }
 
     // Benchmark unfused (MATMUL + ADD)
-    var timer = try std.time.Timer.start();
+    var timer = try Timer.start();
     for (0..BENCHMARK_ITERATIONS) |_| {
         // MATMUL
         for (0..M) |m| {

@@ -16,6 +16,7 @@
 const std = @import("std");
 const testing = std.testing;
 const ggml = @import("ggml");
+const env_compat = @import("env_compat");
 
 // Import Vulkan backend modules
 const vulkan = ggml.backends.vulkan;
@@ -25,7 +26,7 @@ const instance_mod = vulkan.instance;
 const vk = vulkan.vk.vk;
 
 fn testVerbose() bool {
-    return std.posix.getenv("ZILLAMA_TEST_VERBOSE") != null;
+    return env_compat.getenv("ZILLAMA_TEST_VERBOSE") != null;
 }
 
 // Test configuration
@@ -298,20 +299,14 @@ test "multi_gpu: env_var_visible_devices" {
         std.debug.print("══════════════════════\n\n", .{});
     }
 
-    const allocator = testing.allocator;
-
-    const visible_devices_opt: ?[]u8 = std.process.getEnvVarOwned(allocator, "GGML_VK_VISIBLE_DEVICES") catch |err| switch (err) {
-        error.EnvironmentVariableNotFound => null,
-        else => return err,
-    };
-    defer if (visible_devices_opt) |visible_devices| allocator.free(visible_devices);
+    const visible_devices_opt = env_compat.getenv("GGML_VK_VISIBLE_DEVICES");
 
     if (visible_devices_opt == null) {
         if (verbose) {
             std.debug.print("GGML_VK_VISIBLE_DEVICES not set (all devices visible)\n\n", .{});
         }
         // Valid behavior: variable may be unset.
-        try testing.expectEqual(@as(?[]u8, null), visible_devices_opt);
+        try testing.expectEqual(@as(?[]const u8, null), visible_devices_opt);
         return;
     }
 

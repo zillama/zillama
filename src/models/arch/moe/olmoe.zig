@@ -251,7 +251,7 @@ pub const llm_build_olmoe = struct {
 };
 
 test "olmoe builder: builds tiny graph" {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 

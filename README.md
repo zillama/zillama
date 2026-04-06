@@ -148,6 +148,12 @@ zig build
 zig build test
 ```
 
+The root package now delegates Vulkan dependency ownership to `ggml_zig`. If you need to debug that package's own Vulkan suites, do it from `ggml_zig` itself rather than through zillama's build graph.
+
+```bash
+zig build test-e2e
+```
+
 ### Run
 ```bash
 ./zig-out/bin/zillama

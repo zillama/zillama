@@ -342,55 +342,55 @@ test "load: maps qwen packed WQKV tensors (blk.* naming)" {
     defer tmp.cleanup();
 
     const path = "minimal-qwen.gguf";
-    var f = try tmp.dir.createFile(path, .{});
-    defer f.close();
+    var f = try tmp.dir.createFile(std.testing.io, path, .{});
+    defer f.close(std.testing.io);
 
     // Write a minimal GGUF v3 file with enough tensors to validate that
     // `load()` populates packed QKV fields (`wqkv`/`bqkv`) for Qwen-like models.
     //
     // Note: the loader doesn't validate shapes here; it only maps pointers.
-    var bytes = std.ArrayList(u8).init(allocator);
-    defer bytes.deinit();
+    var bytes = std.ArrayList(u8).empty;
+    defer bytes.deinit(allocator);
 
     // Local writer helpers (copied from gguf.zig tests).
     const Writer = struct {
-        fn appendInt(comptime T: type, list: *std.ArrayList(u8), v: T) !void {
+        fn appendInt(comptime T: type, allocator_: std.mem.Allocator, list: *std.ArrayList(u8), v: T) !void {
             var buf: [@sizeOf(T)]u8 = undefined;
             std.mem.writeInt(T, &buf, v, .little);
-            try list.appendSlice(&buf);
+            try list.appendSlice(allocator_, &buf);
         }
 
-        fn appendString(list: *std.ArrayList(u8), s: []const u8) !void {
-            try appendInt(u64, list, @intCast(s.len));
-            try list.appendSlice(s);
+        fn appendString(allocator_: std.mem.Allocator, list: *std.ArrayList(u8), s: []const u8) !void {
+            try appendInt(u64, allocator_, list, @intCast(s.len));
+            try list.appendSlice(allocator_, s);
         }
     };
 
     const alignment: u32 = 32;
 
     // Header.
-    try bytes.appendSlice("GGUF");
-    try Writer.appendInt(u32, &bytes, gguf.GGUF_VERSION);
+    try bytes.appendSlice(allocator, "GGUF");
+    try Writer.appendInt(u32, allocator, &bytes, gguf.GGUF_VERSION);
 
     const n_tensors: i64 = 12;
     const n_kv: i64 = 3;
-    try Writer.appendInt(i64, &bytes, n_tensors);
-    try Writer.appendInt(i64, &bytes, n_kv);
+    try Writer.appendInt(i64, allocator, &bytes, n_tensors);
+    try Writer.appendInt(i64, allocator, &bytes, n_kv);
 
     // KV: general.alignment
-    try Writer.appendString(&bytes, "general.alignment");
-    try Writer.appendInt(i32, &bytes, @intFromEnum(gguf.gguf_type.UINT32));
-    try Writer.appendInt(u32, &bytes, alignment);
+    try Writer.appendString(allocator, &bytes, "general.alignment");
+    try Writer.appendInt(i32, allocator, &bytes, @intFromEnum(gguf.gguf_type.UINT32));
+    try Writer.appendInt(u32, allocator, &bytes, alignment);
 
     // KV: general.architecture = "qwen"
-    try Writer.appendString(&bytes, "general.architecture");
-    try Writer.appendInt(i32, &bytes, @intFromEnum(gguf.gguf_type.STRING));
-    try Writer.appendString(&bytes, "qwen");
+    try Writer.appendString(allocator, &bytes, "general.architecture");
+    try Writer.appendInt(i32, allocator, &bytes, @intFromEnum(gguf.gguf_type.STRING));
+    try Writer.appendString(allocator, &bytes, "qwen");
 
     // KV: qwen.block_count = 1
-    try Writer.appendString(&bytes, "qwen.block_count");
-    try Writer.appendInt(i32, &bytes, @intFromEnum(gguf.gguf_type.UINT32));
-    try Writer.appendInt(u32, &bytes, 1);
+    try Writer.appendString(allocator, &bytes, "qwen.block_count");
+    try Writer.appendInt(i32, allocator, &bytes, @intFromEnum(gguf.gguf_type.UINT32));
+    try Writer.appendInt(u32, allocator, &bytes, 1);
 
     // Tensor meta helpers.
     const ggml_mod = llama.ggml;
@@ -418,14 +418,14 @@ test "load: maps qwen packed WQKV tensors (blk.* naming)" {
     // Write tensor directory, tracking offsets into the data blob.
     var cur_off: u64 = 0;
     for (specs) |spec| {
-        try Writer.appendString(&bytes, spec.name);
-        try Writer.appendInt(u32, &bytes, spec.n_dims);
+        try Writer.appendString(allocator, &bytes, spec.name);
+        try Writer.appendInt(u32, allocator, &bytes, spec.n_dims);
         var d: u32 = 0;
         while (d < spec.n_dims) : (d += 1) {
-            try Writer.appendInt(i64, &bytes, spec.dims[@intCast(d)]);
+            try Writer.appendInt(i64, allocator, &bytes, spec.dims[@intCast(d)]);
         }
-        try Writer.appendInt(i32, &bytes, @intFromEnum(ggml_mod.ggml_type.F32));
-        try Writer.appendInt(u64, &bytes, cur_off);
+        try Writer.appendInt(i32, allocator, &bytes, @intFromEnum(ggml_mod.ggml_type.F32));
+        try Writer.appendInt(u64, allocator, &bytes, cur_off);
 
         // Advance offset by tensor bytes (F32).
         var n_elem: u64 = 1;
@@ -437,13 +437,13 @@ test "load: maps qwen packed WQKV tensors (blk.* naming)" {
     }
 
     // Pad header to alignment.
-    while ((bytes.items.len % alignment) != 0) try bytes.append(0);
+    while ((bytes.items.len % alignment) != 0) try bytes.append(allocator, 0);
 
     // Data blob: fill with deterministic bytes.
-    try bytes.appendNTimes(0xCD, @intCast(cur_off));
-    try f.writeAll(bytes.items);
+    try bytes.appendNTimes(allocator, 0xCD, @intCast(cur_off));
+    try f.writeStreamingAll(std.testing.io, bytes.items);
 
-    const full_path = try tmp.dir.realpathAlloc(allocator, path);
+    const full_path = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", tmp.sub_path[0..], path });
     defer allocator.free(full_path);
 
     var loaded = try load(allocator, full_path);
@@ -461,10 +461,7 @@ test "vendor arch strings are recognized" {
     const allocator = std.testing.allocator;
     const path = "vendor/llama.cpp/src/llama-arch.cpp";
 
-    var file = try std.fs.cwd().openFile(path, .{});
-    defer file.close();
-
-    const text = try file.readToEndAlloc(allocator, 32 * 1024 * 1024);
+    const text = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, allocator, @enumFromInt(32 * 1024 * 1024));
     defer allocator.free(text);
 
     const marker = "static const std::map<llm_arch, const char *> LLM_ARCH_NAMES";

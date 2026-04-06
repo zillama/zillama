@@ -6,6 +6,8 @@ const vk_context = ggml.backends.vulkan.context;
 const gguf = @import("gguf.zig");
 const model_loader_gguf = @import("model_loader_gguf.zig");
 const cli = @import("cli.zig");
+const env_compat = @import("env_compat.zig");
+const io_compat = @import("io_compat.zig");
 
 extern fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 
@@ -23,19 +25,20 @@ fn setEnvBestEffort(allocator: std.mem.Allocator, name: []const u8, value: []con
     _ = setenv(name_z.ptr, value_z.ptr, 1);
 }
 
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
     // Initialize allocator
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
+    io_compat.set(init.io);
 
     // The Vulkan backend uses process-global buffer contexts; tear them down on exit
     // so the debug allocator doesn't report Vulkan buffer metadata as leaks.
     defer ggml.backends.vulkan.buffer_context.deinitGlobalContext(allocator);
 
     // Lightweight CLI parsing (kept intentionally minimal).
-    const args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, args);
+    const args = try collectArgs(allocator, init.minimal.args);
+    defer freeArgs(allocator, args);
 
     if (args.len >= 2 and (std.mem.eql(u8, argSlice(args[1]), "--help") or std.mem.eql(u8, argSlice(args[1]), "-h"))) {
         printHelp(argSlice(args[0]));
@@ -74,7 +77,7 @@ pub fn main() !void {
 
         const n_ctx_flag = parseFlagU32Optional(args, "--n-ctx");
         const n_ctx_env: ?u32 = blk: {
-            const env_val = std.posix.getenv("ZILLAMA_N_CTX") orelse break :blk null;
+            const env_val = env_compat.getenv("ZILLAMA_N_CTX") orelse break :blk null;
             break :blk std.fmt.parseInt(u32, env_val, 10) catch null;
         };
 
@@ -88,7 +91,7 @@ pub fn main() !void {
             4096;
 
         const prefill_max_tokens_u32 = parseFlagU32Optional(args, "--prefill-max-tokens") orelse blk: {
-            const env_val = std.posix.getenv("ZILLAMA_PREFILL_MAX_TOKENS") orelse break :blk 512;
+            const env_val = env_compat.getenv("ZILLAMA_PREFILL_MAX_TOKENS") orelse break :blk 512;
             break :blk std.fmt.parseInt(u32, env_val, 10) catch 512;
         };
         const prefill_max_tokens: usize = @max(@as(usize, 1), @as(usize, @intCast(prefill_max_tokens_u32)));
@@ -233,6 +236,28 @@ pub fn main() !void {
     std.debug.print("\nNext step: Command buffer recording (Phase 3)\n", .{});
 }
 
+fn collectArgs(allocator: std.mem.Allocator, process_args: std.process.Args) ![][:0]const u8 {
+    var iter = try std.process.Args.Iterator.initAllocator(process_args, allocator);
+    defer iter.deinit();
+
+    var args: std.ArrayList([:0]const u8) = .empty;
+    errdefer {
+        for (args.items) |arg| allocator.free(arg);
+        args.deinit(allocator);
+    }
+
+    while (iter.next()) |arg| {
+        try args.append(allocator, try allocator.dupeZ(u8, arg));
+    }
+
+    return try args.toOwnedSlice(allocator);
+}
+
+fn freeArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) void {
+    for (args) |arg| allocator.free(arg);
+    allocator.free(args);
+}
+
 fn printHelp(exe: []const u8) void {
     std.debug.print(
         "Usage:\n" ++
@@ -266,7 +291,11 @@ fn printHelp(exe: []const u8) void {
     );
 }
 
-fn parseFlagValue(args: []const [:0]u8, flag: []const u8) ![]const u8 {
+test {
+    _ = cli;
+}
+
+fn parseFlagValue(args: []const [:0]const u8, flag: []const u8) ![]const u8 {
     var i: usize = 1;
     while (i + 1 < args.len) : (i += 1) {
         if (std.mem.eql(u8, argSlice(args[i]), flag)) return argSlice(args[i + 1]);
@@ -274,7 +303,7 @@ fn parseFlagValue(args: []const [:0]u8, flag: []const u8) ![]const u8 {
     return error.MissingArgument;
 }
 
-fn parseFlagValueOptional(args: []const [:0]u8, flag: []const u8) ?[]const u8 {
+fn parseFlagValueOptional(args: []const [:0]const u8, flag: []const u8) ?[]const u8 {
     var i: usize = 1;
     while (i + 1 < args.len) : (i += 1) {
         if (std.mem.eql(u8, argSlice(args[i]), flag)) return argSlice(args[i + 1]);
@@ -282,24 +311,24 @@ fn parseFlagValueOptional(args: []const [:0]u8, flag: []const u8) ?[]const u8 {
     return null;
 }
 
-fn hasFlag(args: []const [:0]u8, flag: []const u8) bool {
+fn hasFlag(args: []const [:0]const u8, flag: []const u8) bool {
     for (args[1..]) |arg| {
         if (std.mem.eql(u8, argSlice(arg), flag)) return true;
     }
     return false;
 }
 
-fn parseFlagU32Optional(args: []const [:0]u8, flag: []const u8) ?u32 {
+fn parseFlagU32Optional(args: []const [:0]const u8, flag: []const u8) ?u32 {
     const s = parseFlagValueOptional(args, flag) orelse return null;
     return std.fmt.parseInt(u32, s, 10) catch null;
 }
 
-fn parseFlagU64Optional(args: []const [:0]u8, flag: []const u8) ?u64 {
+fn parseFlagU64Optional(args: []const [:0]const u8, flag: []const u8) ?u64 {
     const s = parseFlagValueOptional(args, flag) orelse return null;
     return std.fmt.parseInt(u64, s, 10) catch null;
 }
 
-fn parseFlagF32Optional(args: []const [:0]u8, flag: []const u8) ?f32 {
+fn parseFlagF32Optional(args: []const [:0]const u8, flag: []const u8) ?f32 {
     const s = parseFlagValueOptional(args, flag) orelse return null;
     return std.fmt.parseFloat(f32, s) catch null;
 }

@@ -182,7 +182,7 @@ pub const llm_build_refact = struct {
 };
 
 test "refact builder: builds tiny graph" {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 

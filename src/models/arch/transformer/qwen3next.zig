@@ -919,6 +919,13 @@ fn build_layer_attn_linear(
     );
     base.cb(last_conv_states, "last_conv_states", il);
 
+    const last_conv_states_flat = ggml.ggml_view_1d(
+        ctx0,
+        last_conv_states,
+        (conv_kernel_size - 1) * conv_channels * n_seqs,
+        0,
+    );
+
     const kv_head: u32 = rs_cache.head;
     const state_update_target = ggml.ggml_view_1d(
         ctx0,
@@ -928,7 +935,7 @@ fn build_layer_attn_linear(
     );
     base.cb(state_update_target, "state_update_target", il);
 
-    base.gf.build_forward_expand(ggml.ggml_cpy(ctx0, last_conv_states, state_update_target)) catch unreachable;
+    base.gf.build_forward_expand(ggml.ggml_cpy(ctx0, last_conv_states_flat, state_update_target)) catch unreachable;
     base.cb(conv_states_all, "conv_states_updated", il);
 
     // Apply SSM convolution
@@ -1159,14 +1166,13 @@ fn build_qwen3next_common(base: *llm_graph_context, model: *llama_model_repr) Bu
     const inp_pos = graph.build_inp_pos_impl(base);
     const inp_out_ids = graph.build_inp_out_ids_impl(base);
 
-    const causal_mask = ctx0.tri(
-        ggml.ggml_fill_inplace(ctx0, ggml.ggml_new_tensor_2d(ctx0, ggml.ggml_type.F32, @intCast(base.ubatch.n_seq_tokens), @intCast(base.ubatch.n_seq_tokens)), 1.0),
-        .LOWER,
-    ) catch unreachable;
-
-    const identity = ctx0.diag(
-        ggml.ggml_fill_inplace(ctx0, ggml.ggml_new_tensor_1d(ctx0, ggml.ggml_type.F32, @intCast(base.ubatch.n_seq_tokens)), 1.0),
-    ) catch unreachable;
+    const causal_fill = ggml.ggml_fill_inplace(
+        ctx0,
+        ggml.ggml_new_tensor_2d(ctx0, ggml.ggml_type.F32, @intCast(base.ubatch.n_seq_tokens), @intCast(base.ubatch.n_seq_tokens)),
+        1.0,
+    );
+    const causal_mask = ctx0.tri(causal_fill, .LOWER) catch unreachable;
+    const identity = ggml.ggml_sub(ctx0, ctx0.tri(causal_fill, .LOWER_DIAG) catch unreachable, causal_mask);
 
     base.gf.build_forward_expand(causal_mask) catch unreachable;
     base.gf.build_forward_expand(identity) catch unreachable;
@@ -1264,8 +1270,22 @@ pub const llm_build_qwen3next = struct {
     }
 };
 
+fn tensorHasAncestorOp(tensor_opt: ?*ggml.ggml_tensor, wanted: ggml.ggml_op, depth: usize) bool {
+    const tensor = tensor_opt orelse return false;
+    if (tensor.*.op == wanted) return true;
+    if (depth == 0) return false;
+
+    for (tensor.*.src[0..ggml.GGML_MAX_SRC]) |src| {
+        if (tensorHasAncestorOp(src, wanted, depth - 1)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 test "qwen3next: minimal graph builds" {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
@@ -1420,4 +1440,207 @@ test "qwen3next: minimal graph builds" {
     };
 
     try llm_build_qwen3next.init(&model, params);
+}
+
+test "qwen3next builder: recurrent decode block threads rs state into logits" {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+
+    const ggml_ctx = try ggml.ggml_init(allocator, .{ .mem_size = 32 * 1024 * 1024, .no_alloc = false, .pool_allocator = null });
+    defer ggml.ggml_free(ggml_ctx);
+
+    var cgraph = try ggml.ggml_cgraph.init(allocator, 4096);
+    defer cgraph.deinit(allocator);
+
+    var hparams = std.mem.zeroes(llama.llama_hparams);
+    hparams.n_layer = 1;
+    hparams.n_embd = 8;
+    hparams.n_head_arr[0] = 1;
+    hparams.n_head_kv_arr[0] = 1;
+    hparams.n_embd_head_k = 4;
+    hparams.n_embd_head_v = 4;
+    hparams.n_rot = 4;
+    hparams.f_norm_rms_eps = 1e-6;
+    hparams.f_norm_eps = 1e-5;
+    hparams.recurrent_layer_arr[0] = true;
+    hparams.ssm_d_conv = 2;
+    hparams.ssm_d_inner = 4;
+    hparams.ssm_d_state = 4;
+    hparams.ssm_n_group = 1;
+    hparams.ssm_dt_rank = 1;
+
+    var dummy_cb_user_data: ggml.ggml_cb_user_data_struct = undefined;
+
+    const cparams = llama.llama_cparams{
+        .n_ctx = 16,
+        .n_ctx_seq = 16,
+        .n_batch = 0,
+        .n_ubatch = 0,
+        .n_seq_max = 0,
+        .n_threads = 0,
+        .n_threads_batch = 0,
+        .rope_freq_base = 10000.0,
+        .rope_freq_scale = 1.0,
+        .n_ctx_orig_yarn = 0,
+        .yarn_ext_factor = 0.0,
+        .yarn_attn_factor = 0.0,
+        .yarn_beta_fast = 0.0,
+        .yarn_beta_slow = 0.0,
+        .embeddings = false,
+        .causal_attn = true,
+        .offload_kqv = false,
+        .flash_attn = false,
+        .no_perf = false,
+        .warmup = false,
+        .op_offload = false,
+        .kv_unified = false,
+        .pooling_type = .LLAMA_POOLING_TYPE_NONE,
+        .cb_eval = null,
+        .cb_eval_user_data = &dummy_cb_user_data,
+    };
+
+    var token: i32 = 3;
+    var pos: i32 = 0;
+    var ubatch = std.mem.zeroes(llama.llama_ubatch);
+    ubatch.n_tokens = 1;
+    ubatch.n_seq_tokens = 1;
+    ubatch.n_seqs = 1;
+    ubatch.token = @ptrCast(&token);
+    ubatch.pos = @ptrCast(&pos);
+
+    const vocab: i64 = 8;
+    const d_inner: i64 = @intCast(hparams.ssm_d_inner);
+    const head_k_dim: i64 = @intCast(hparams.ssm_d_state);
+    const num_k_heads: i64 = @intCast(hparams.ssm_n_group);
+    const num_v_heads: i64 = @intCast(hparams.ssm_dt_rank);
+    const head_v_dim: i64 = @divExact(d_inner, num_v_heads);
+    const qkvz_dim: i64 = 2 * head_k_dim + 2 * head_v_dim * @divExact(num_v_heads, num_k_heads);
+    const beta_alpha_dim: i64 = 2 * @divExact(num_v_heads, num_k_heads);
+    const conv_channels: i64 = d_inner + 2 * num_k_heads * head_k_dim;
+    const ff: i64 = 12;
+
+    const tok_embd = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, @intCast(hparams.n_embd), vocab);
+    const attn_norm = ggml.ggml_new_tensor_1d(ggml_ctx, .F32, @intCast(hparams.n_embd));
+    const attn_post_norm = ggml.ggml_new_tensor_1d(ggml_ctx, .F32, @intCast(hparams.n_embd));
+    const ssm_in = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, @intCast(hparams.n_embd), qkvz_dim * num_k_heads);
+    const ssm_beta_alpha = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, @intCast(hparams.n_embd), beta_alpha_dim * num_k_heads);
+    const ssm_dt = ggml.ggml_new_tensor_1d(ggml_ctx, .F32, num_v_heads);
+    const ssm_a = ggml.ggml_new_tensor_1d(ggml_ctx, .F32, num_v_heads);
+    const ssm_conv1d = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, @intCast(hparams.ssm_d_conv), conv_channels);
+    const ssm_norm = ggml.ggml_new_tensor_1d(ggml_ctx, .F32, head_v_dim);
+    const ssm_out = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, head_v_dim * num_v_heads, @intCast(hparams.n_embd));
+    const ffn_up = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, @intCast(hparams.n_embd), ff);
+    const ffn_gate = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, @intCast(hparams.n_embd), ff);
+    const ffn_down = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, ff, @intCast(hparams.n_embd));
+    const out_norm = ggml.ggml_new_tensor_1d(ggml_ctx, .F32, @intCast(hparams.n_embd));
+    const out = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, @intCast(hparams.n_embd), vocab);
+
+    var layer = std.mem.zeroes(llama.llama_layer_struct);
+    layer.attn_norm = attn_norm;
+    layer.attn_post_norm = attn_post_norm;
+    layer.ssm_in = ssm_in;
+    layer.ssm_beta_alpha = ssm_beta_alpha;
+    layer.ssm_dt = ssm_dt;
+    layer.ssm_a = ssm_a;
+    layer.ssm_conv1d = ssm_conv1d;
+    layer.ssm_norm = ssm_norm;
+    layer.ssm_out = ssm_out;
+    layer.ffn_up = ffn_up;
+    layer.ffn_gate = ffn_gate;
+    layer.ffn_down = ffn_down;
+
+    var layers = [_]llama.llama_layer_struct{layer};
+
+    var model: llama_model_repr = undefined;
+    model.arch = .LLM_ARCH_QWEN3NEXT;
+    model.type = 0;
+    model.name = null;
+    model.tok_embd = tok_embd;
+    model.type_embd = null;
+    model.pos_embd = null;
+    model.tok_norm = null;
+    model.tok_norm_b = null;
+    model.output_norm = out_norm;
+    model.output_norm_b = null;
+    model.layers = &layers;
+    model.output_b = null;
+    model.output_norm_enc = null;
+    model.output = out;
+
+    var rs_cache = try llama.recurrent_cache.RecurrentCache.init(allocator, ggml_ctx, &hparams, 1, 1);
+    defer rs_cache.deinit(allocator);
+
+    var mem_ctx = llama.llama_memory_context_i_struct{ .kind = .hybrid, .kv = null, .rs = @ptrCast(&rs_cache) };
+
+    var res = llama.llm_graph_result{
+        .t_tokens = null,
+        .t_pos = null,
+        .t_rs_copy = null,
+        .t_logits = null,
+        .t_embd = null,
+        .t_embd_pooled = null,
+        .t_attn_scale = null,
+        .gf = &cgraph,
+        .ctx = ggml_ctx,
+        .inputs = null,
+        .max_nodes = 4096,
+    };
+
+    const params = llm_graph_params{
+        .arch = model.arch,
+        .hparams = hparams,
+        .cparams = cparams,
+        .ubatch = ubatch,
+        .gtype = .LLM_GRAPH_TYPE_DEFAULT,
+        .sched = undefined,
+        .backend_cpu = undefined,
+        .cvec = null,
+        .loras = null,
+        .mctx = @ptrCast(&mem_ctx),
+        .cross = null,
+        .n_outputs = 0,
+        .cb = null,
+        .res = &res,
+    };
+
+    try llm_build_qwen3next.init(&model, params);
+    try std.testing.expect(res.t_logits != null);
+    try std.testing.expect(res.t_rs_copy != null);
+    try std.testing.expectEqual(@as(i64, 1), res.t_rs_copy.?.dims[0]);
+
+    const n_nodes: usize = @intCast(cgraph.graph.n_nodes);
+    var ssm_conv_count: usize = 0;
+    var cumsum_count: usize = 0;
+    var solve_tri_count: usize = 0;
+    var get_rows_count: usize = 0;
+    var cpy_count: usize = 0;
+    var rope_count: usize = 0;
+    var set_rows_count: usize = 0;
+
+    for (cgraph.graph.nodes[0..n_nodes]) |t| {
+        switch (t.*.op) {
+            .SSM_CONV => ssm_conv_count += 1,
+            .CUMSUM => cumsum_count += 1,
+            .SOLVE_TRI => solve_tri_count += 1,
+            .GET_ROWS => get_rows_count += 1,
+            .CPY => cpy_count += 1,
+            .ROPE => rope_count += 1,
+            .SET_ROWS => set_rows_count += 1,
+            else => {},
+        }
+    }
+
+    try std.testing.expect(ssm_conv_count >= 1);
+    try std.testing.expect(cumsum_count >= 1);
+    try std.testing.expect(solve_tri_count >= 1);
+    try std.testing.expect(get_rows_count >= 2);
+    try std.testing.expect(cpy_count >= 2);
+    try std.testing.expectEqual(@as(usize, 0), rope_count);
+    try std.testing.expectEqual(@as(usize, 0), set_rows_count);
+
+    try std.testing.expect(tensorHasAncestorOp(res.t_logits, .SSM_CONV, 64));
+    try std.testing.expect(tensorHasAncestorOp(res.t_logits, .CUMSUM, 64));
+    try std.testing.expect(tensorHasAncestorOp(res.t_logits, .SOLVE_TRI, 64));
+    try std.testing.expect(tensorHasAncestorOp(res.t_logits, .RMS_NORM, 64));
 }

@@ -344,7 +344,7 @@ pub const llm_build_minicpm3 = struct {
 };
 
 test "minicpm3 builder: builds tiny graph" {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 

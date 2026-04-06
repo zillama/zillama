@@ -128,7 +128,7 @@ pub const Tokenizer = struct {
     pub fn encode(self: *const Tokenizer, allocator: std.mem.Allocator, text: []const u8) ![]TokenId {
         // First, match any known special/control tokens as whole strings.
         // Between special tokens, fall back to the normal GPT-2 byte-BPE encoding.
-        var out = std.ArrayList(TokenId){};
+        var out = std.ArrayList(TokenId).empty;
         errdefer out.deinit(allocator);
 
         var seg_start: usize = 0;
@@ -367,7 +367,7 @@ pub const Tokenizer = struct {
         if (piece.len == 0) return;
 
         // 1) bytes -> unicode string (UTF-8) using byte encoder
-        var enc = std.ArrayList(u8){};
+        var enc = std.ArrayList(u8).empty;
         defer enc.deinit(allocator);
         try bytesToUnicodeUtf8(allocator, self.byte_encoder, piece, &enc);
 
@@ -390,7 +390,7 @@ pub const Tokenizer = struct {
     }
 
     fn encodeBytesFallback(self: *const Tokenizer, out: *std.ArrayList(TokenId), allocator: std.mem.Allocator, piece: []const u8) !void {
-        var tmp = std.ArrayList(u8){};
+        var tmp = std.ArrayList(u8).empty;
         defer tmp.deinit(self.allocator);
 
         for (piece) |b| {
@@ -403,7 +403,7 @@ pub const Tokenizer = struct {
     }
 
     pub fn decode(self: *const Tokenizer, allocator: std.mem.Allocator, tokens: []const TokenId) ![]u8 {
-        var out = std.ArrayList(u8){};
+        var out = std.ArrayList(u8).empty;
         errdefer out.deinit(allocator);
 
         for (tokens) |tid| {
@@ -448,7 +448,7 @@ fn buildSpecialTokenList(allocator: std.mem.Allocator, token_to_id: *const std.S
         "<|im_end|>",
     };
 
-    var list = std.ArrayList(SpecialToken){};
+    var list = std.ArrayList(SpecialToken).empty;
     errdefer list.deinit(allocator);
 
     for (candidates) |s| {
@@ -471,7 +471,7 @@ fn buildByteUnicodeMaps(encoder: *[256]u21, decoder: *std.AutoHashMap(u21, u8)) 
     // This avoids hardcoding a 256-entry table.
 
     const gpa = std.heap.page_allocator;
-    var bs = std.ArrayList(u16){};
+    var bs = std.ArrayList(u16).empty;
     defer bs.deinit(gpa);
     try bs.ensureTotalCapacity(gpa, 256);
 
@@ -480,7 +480,7 @@ fn buildByteUnicodeMaps(encoder: *[256]u21, decoder: *std.AutoHashMap(u21, u8)) 
     for (161..173) |b| try bs.append(gpa, @intCast(b));
     for (174..256) |b| try bs.append(gpa, @intCast(b));
 
-    var cs = std.ArrayList(u21){};
+    var cs = std.ArrayList(u21).empty;
     defer cs.deinit(gpa);
     try cs.ensureTotalCapacity(gpa, bs.items.len);
     for (bs.items) |b| try cs.append(gpa, @intCast(b));
@@ -538,7 +538,7 @@ const Symbol = struct {
 
 fn bpe(self: *const Tokenizer, allocator: std.mem.Allocator, word: []const u8) ![]const []const u8 {
     // Split `word` into UTF-8 codepoint symbols.
-    var symbols = std.ArrayList(Symbol){};
+    var symbols = std.ArrayList(Symbol).empty;
     defer symbols.deinit(allocator);
 
     var it = std.unicode.Utf8Iterator{ .bytes = word, .i = 0 };

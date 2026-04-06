@@ -1,5 +1,6 @@
 const std = @import("std");
 const ggml = @import("ggml");
+const io_compat = @import("io_compat.zig");
 
 pub const Error = error{
     InvalidMagic,
@@ -64,7 +65,7 @@ pub const Kv = struct {
 ///   read-only mmapped GGUF file. They remain valid until `deinit()`.
 pub const Context = struct {
     allocator: std.mem.Allocator,
-    file: std.fs.File,
+    file: std.Io.File,
     map: []align(std.heap.page_size_min) const u8,
 
     version: u32,
@@ -80,16 +81,20 @@ pub const Context = struct {
     alignment: u32,
 
     pub fn open(allocator: std.mem.Allocator, path: []const u8) !Context {
-        var file = try std.fs.cwd().openFile(path, .{ .mode = .read_only });
-        errdefer file.close();
+        const io = io_compat.get();
+        var file = if (std.fs.path.isAbsolute(path))
+            try std.Io.Dir.openFileAbsolute(io, path, .{ .mode = .read_only })
+        else
+            try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only });
+        errdefer file.close(io);
 
-        const stat = try file.stat();
+        const stat = try file.stat(io);
         if (stat.size == 0) return Error.Truncated;
 
         const mapped = try std.posix.mmap(
             null,
             @intCast(stat.size),
-            std.posix.PROT.READ,
+            .{ .READ = true },
             .{ .TYPE = .PRIVATE },
             file.handle,
             0,
@@ -117,7 +122,7 @@ pub const Context = struct {
         self.allocator.free(self.kv);
         self.allocator.free(self.tensors);
         std.posix.munmap(self.map);
-        self.file.close();
+        self.file.close(io_compat.get());
     }
 
     pub fn getVersion(self: *const Context) u32 {
@@ -534,41 +539,41 @@ test "gguf: parse minimal file" {
     defer tmp.cleanup();
 
     const path = "minimal.gguf";
-    var f = try tmp.dir.createFile(path, .{});
-    defer f.close();
+    var f = try tmp.dir.createFile(std.testing.io, path, .{});
+    defer f.close(std.testing.io);
 
     // Build a minimal GGUF v3 file:
     // magic + version + n_tensors + n_kv + 1 kv (general.alignment=32) + 1 tensor + aligned blob
-    var bytes = std.ArrayList(u8).init(allocator);
-    defer bytes.deinit();
+    var bytes = std.ArrayList(u8).empty;
+    defer bytes.deinit(allocator);
 
-    try bytes.appendSlice("GGUF");
-    try appendInt(u32, &bytes, GGUF_VERSION);
-    try appendInt(i64, &bytes, 1); // n_tensors
-    try appendInt(i64, &bytes, 1); // n_kv
+    try bytes.appendSlice(allocator, "GGUF");
+    try appendInt(u32, allocator, &bytes, GGUF_VERSION);
+    try appendInt(i64, allocator, &bytes, 1); // n_tensors
+    try appendInt(i64, allocator, &bytes, 1); // n_kv
 
-    try appendString(&bytes, "general.alignment");
-    try appendInt(i32, &bytes, @intFromEnum(gguf_type.UINT32));
-    try appendInt(u32, &bytes, 32);
+    try appendString(allocator, &bytes, "general.alignment");
+    try appendInt(i32, allocator, &bytes, @intFromEnum(gguf_type.UINT32));
+    try appendInt(u32, allocator, &bytes, 32);
 
     // one tensor: name="t", dims=[32], type=Q4_0, data_offset=0
-    try appendString(&bytes, "t");
-    try appendInt(u32, &bytes, 1); // n_dims
-    try appendInt(i64, &bytes, 32);
-    try appendInt(i32, &bytes, @intFromEnum(ggml.ggml_type.Q4_0));
-    try appendInt(u64, &bytes, 0); // data_offset within blob
+    try appendString(allocator, &bytes, "t");
+    try appendInt(u32, allocator, &bytes, 1); // n_dims
+    try appendInt(i64, allocator, &bytes, 32);
+    try appendInt(i32, allocator, &bytes, @intFromEnum(ggml.ggml_type.Q4_0));
+    try appendInt(u64, allocator, &bytes, 0); // data_offset within blob
 
     // pad to 32
-    while ((bytes.items.len % 32) != 0) try bytes.append(0);
+    while ((bytes.items.len % 32) != 0) try bytes.append(allocator, 0);
 
     // data blob: Q4_0 of 32 elements is exactly one block.
     // sizeof(block_q4_0) = sizeof(half) + 16 = 18
     const payload = [_]u8{0xAB} ** 18;
-    try bytes.appendSlice(&payload);
+    try bytes.appendSlice(allocator, &payload);
 
-    try f.writeAll(bytes.items);
+    try f.writeStreamingAll(std.testing.io, bytes.items);
 
-    const full_path = try tmp.dir.realpathAlloc(allocator, path);
+    const full_path = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", tmp.sub_path[0..], path });
     defer allocator.free(full_path);
 
     var ctx = try Context.open(allocator, full_path);
@@ -589,13 +594,13 @@ test "gguf: parse minimal file" {
     try std.testing.expectEqual(@as(u8, 0xAB), data[0]);
 }
 
-fn appendInt(comptime T: type, list: *std.ArrayList(u8), v: T) !void {
+fn appendInt(comptime T: type, allocator: std.mem.Allocator, list: *std.ArrayList(u8), v: T) !void {
     var buf: [@sizeOf(T)]u8 = undefined;
     std.mem.writeInt(T, &buf, v, .little);
-    try list.appendSlice(&buf);
+    try list.appendSlice(allocator, &buf);
 }
 
-fn appendString(list: *std.ArrayList(u8), s: []const u8) !void {
-    try appendInt(u64, list, @intCast(s.len));
-    try list.appendSlice(s);
+fn appendString(allocator: std.mem.Allocator, list: *std.ArrayList(u8), s: []const u8) !void {
+    try appendInt(u64, allocator, list, @intCast(s.len));
+    try list.appendSlice(allocator, s);
 }

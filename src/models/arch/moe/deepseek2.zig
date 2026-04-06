@@ -23,6 +23,7 @@ const llama_model = llama.llama_model;
 const llama_model_repr = llama.llama_model_repr;
 const llm_graph_context = llama.llm_graph_context;
 const llm_graph_params = llama.llm_graph_params;
+const kv_cache_mod = @import("../../../kv_cache.zig");
 
 pub const BuildError = error{ InvalidArgument, InitFailed, MissingTensor, Unsupported } || ggml.Error;
 
@@ -509,8 +510,32 @@ pub const llm_build_deepseek2 = struct {
     }
 };
 
+fn tensorHasAncestorOp(tensor_opt: ?*ggml.ggml_tensor, wanted: ggml.ggml_op, depth: usize) bool {
+    const tensor = tensor_opt orelse return false;
+    if (tensor.*.op == wanted) return true;
+    if (depth == 0) return false;
+
+    for (tensor.*.src[0..ggml.GGML_MAX_SRC]) |src| {
+        if (tensorHasAncestorOp(src, wanted, depth - 1)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+fn tensorUsesSource(tensor: *ggml.ggml_tensor, source: *ggml.ggml_tensor) bool {
+    for (tensor.*.src[0..ggml.GGML_MAX_SRC]) |src| {
+        if (src == source) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 test "deepseek2 builder: builds tiny graph (non-MLA)" {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
@@ -701,4 +726,450 @@ test "deepseek2 builder: builds tiny graph (non-MLA)" {
 
     try llama.llama_model_build_graph(&model, params);
     try std.testing.expect(res.t_logits != null);
+}
+
+test "deepseek2 builder: non-MLA kv-cache path repeats RoPE heads before SET_ROWS" {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+
+    const ggml_ctx = try ggml.ggml_init(allocator, .{ .mem_size = 32 * 1024 * 1024, .no_alloc = false, .pool_allocator = null });
+    defer ggml.ggml_free(ggml_ctx);
+
+    var cgraph = try ggml.ggml_cgraph.init(allocator, 4096);
+    defer cgraph.deinit(allocator);
+
+    var res = llama.llm_graph_result{
+        .t_tokens = null,
+        .t_pos = null,
+        .t_rs_copy = null,
+        .t_logits = null,
+        .t_embd = null,
+        .t_embd_pooled = null,
+        .t_attn_scale = null,
+        .gf = &cgraph,
+        .ctx = ggml_ctx,
+        .inputs = null,
+        .max_nodes = 4096,
+    };
+
+    var hparams = std.mem.zeroes(llama.llama_hparams);
+    hparams.n_embd = 8;
+    hparams.n_layer = 1;
+    hparams.n_layer_dense_lead = 0;
+    hparams.n_rot = 2;
+    hparams.n_embd_head_k = 4;
+    hparams.n_embd_head_v = 4;
+    hparams.n_embd_head_k_mla = 0;
+    hparams.n_embd_head_v_mla = 0;
+    hparams.n_lora_kv = 3;
+    hparams.n_head_arr[0] = 2;
+    hparams.n_head_kv_arr[0] = 2;
+    hparams.n_expert = 4;
+    hparams.n_expert_used = 2;
+    hparams.f_norm_rms_eps = 1e-6;
+    hparams.f_norm_eps = 1e-5;
+    hparams.f_attn_temp_scale = 0.0;
+    hparams.rope_yarn_log_mul = 0.0;
+    hparams.expert_gating_func = @intFromEnum(llama.llama_expert_gating_func_type.LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX);
+
+    var dummy_cb_user_data: ggml.ggml_cb_user_data_struct = undefined;
+
+    const cparams = llama.llama_cparams{
+        .n_ctx = 16,
+        .n_ctx_seq = 16,
+        .n_batch = 0,
+        .n_ubatch = 0,
+        .n_seq_max = 0,
+        .n_threads = 0,
+        .n_threads_batch = 0,
+        .rope_freq_base = 10000.0,
+        .rope_freq_scale = 1.0,
+        .n_ctx_orig_yarn = 0,
+        .yarn_ext_factor = 0.0,
+        .yarn_attn_factor = 0.0,
+        .yarn_beta_fast = 0.0,
+        .yarn_beta_slow = 0.0,
+        .embeddings = false,
+        .causal_attn = true,
+        .offload_kqv = false,
+        .flash_attn = false,
+        .no_perf = false,
+        .warmup = false,
+        .op_offload = false,
+        .kv_unified = false,
+        .pooling_type = .LLAMA_POOLING_TYPE_NONE,
+        .cb_eval = null,
+        .cb_eval_user_data = &dummy_cb_user_data,
+    };
+
+    var tokens = [_]i32{ 1, 2 };
+    var pos = [_]i32{ 0, 1 };
+    var ubatch = std.mem.zeroes(llama.llama_ubatch);
+    ubatch.n_tokens = 2;
+    ubatch.n_seq_tokens = 2;
+    ubatch.n_seqs = 1;
+    ubatch.token = &tokens[0];
+    ubatch.pos = pos[0..].ptr;
+
+    const vocab: i64 = 8;
+    const n_embd: i64 = @intCast(hparams.n_embd);
+    const n_ff: i64 = 16;
+
+    const tok_embd = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, n_embd, vocab);
+    const output = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, n_embd, vocab);
+
+    const attn_norm = ggml.ggml_new_tensor_1d(ggml_ctx, .F32, n_embd);
+    const q_a_norm = ggml.ggml_new_tensor_1d(ggml_ctx, .F32, n_embd);
+    const kv_a_norm = ggml.ggml_new_tensor_1d(ggml_ctx, .F32, @intCast(hparams.n_lora_kv));
+
+    const wq_a = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, n_embd, n_embd);
+    const wq_b = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, n_embd, n_embd);
+    const wkv_a_mqa = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, n_embd, @as(i64, @intCast(hparams.n_lora_kv)) + @as(i64, @intCast(hparams.n_rot)));
+    const wkv_b = ggml.ggml_new_tensor_2d(
+        ggml_ctx,
+        .F32,
+        @intCast(hparams.n_lora_kv),
+        @as(i64, @intCast((hparams.n_embd_head_k - hparams.n_rot) + hparams.n_embd_head_v)) * @as(i64, @intCast(hparams.n_head_arr[0])),
+    );
+    const wo = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, n_embd, n_embd);
+
+    const ffn_norm = ggml.ggml_new_tensor_1d(ggml_ctx, .F32, n_embd);
+    const gate_inp = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, n_embd, @intCast(hparams.n_expert));
+    const up_exps = ggml.ggml_new_tensor_3d(ggml_ctx, .F32, n_embd, n_ff, @intCast(hparams.n_expert));
+    const gate_exps = ggml.ggml_new_tensor_3d(ggml_ctx, .F32, n_embd, n_ff, @intCast(hparams.n_expert));
+    const down_exps = ggml.ggml_new_tensor_3d(ggml_ctx, .F32, n_ff, n_embd, @intCast(hparams.n_expert));
+    const up_shexp = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, n_embd, n_ff);
+    const gate_shexp = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, n_embd, n_ff);
+    const down_shexp = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, n_ff, n_embd);
+
+    var layer = std.mem.zeroes(llama.llama_layer_struct);
+    layer.attn_norm = attn_norm;
+    layer.wq_a = wq_a;
+    layer.attn_q_a_norm = q_a_norm;
+    layer.wq_b = wq_b;
+    layer.wkv_a_mqa = wkv_a_mqa;
+    layer.attn_kv_a_norm = kv_a_norm;
+    layer.wkv_b = wkv_b;
+    layer.wo = wo;
+    layer.ffn_norm = ffn_norm;
+    layer.ffn_gate_inp = gate_inp;
+    layer.ffn_up_exps = up_exps;
+    layer.ffn_gate_exps = gate_exps;
+    layer.ffn_down_exps = down_exps;
+    layer.ffn_up_shexp = up_shexp;
+    layer.ffn_gate_shexp = gate_shexp;
+    layer.ffn_down_shexp = down_shexp;
+
+    var layers = [_]llama.llama_layer_struct{layer};
+
+    var model: llama_model_repr = undefined;
+    model.arch = .LLM_ARCH_DEEPSEEK2;
+    model.type = 0;
+    model.name = null;
+    model.tok_embd = tok_embd;
+    model.type_embd = null;
+    model.pos_embd = null;
+    model.tok_norm = null;
+    model.tok_norm_b = null;
+    model.output_norm = ggml.ggml_new_tensor_1d(ggml_ctx, .F32, n_embd);
+    model.output_norm_b = null;
+    model.layers = layers[0..];
+    model.output = output;
+    model.output_b = null;
+    model.output_norm_enc = null;
+
+    var dummy_sched_storage: ggml.ggml_backend_sched_struct = undefined;
+    const dummy_sched: ggml.ggml_backend_sched_t = &dummy_sched_storage;
+
+    var dummy_backend_storage: ggml.ggml_backend_struct = undefined;
+    const dummy_backend: ggml.ggml_backend_t = &dummy_backend_storage;
+
+    const head_dim: i64 = @intCast(hparams.n_embd_head_k);
+    const n_layer: usize = @intCast(hparams.n_layer);
+    const n_head_kv: i64 = @intCast(hparams.n_head_kv_arr[0]);
+    const n_ctx: i64 = @intCast(cparams.n_ctx);
+
+    var kv_cache = try kv_cache_mod.KvCache.init(allocator, ggml_ctx, n_layer, n_ctx, head_dim, n_head_kv);
+    defer kv_cache.deinit(allocator);
+
+    var mctx_storage: llama.llama_memory_context_i_struct = .{ .kind = .kv_cache, .kv = @ptrCast(&kv_cache), .rs = null };
+    const mctx: llama.llama_memory_context_i = &mctx_storage;
+
+    var dummy_cross_storage: llama.llama_cross_struct = undefined;
+    const dummy_cross: llama.llama_cross = &dummy_cross_storage;
+
+    var alloc_copy = allocator;
+    var cvec = llama.llama_adapter_cvec_init(&alloc_copy, 0, 0);
+    defer llama.llama_adapter_cvec_deinit(&cvec);
+
+    var loras = llama.llama_adapter_loras.init(allocator);
+    defer loras.deinit();
+
+    const params = llama.llm_graph_params{
+        .arch = .LLM_ARCH_DEEPSEEK2,
+        .hparams = hparams,
+        .cparams = cparams,
+        .ubatch = ubatch,
+        .gtype = .LLM_GRAPH_TYPE_DEFAULT,
+        .sched = dummy_sched,
+        .backend_cpu = dummy_backend,
+        .cvec = &cvec,
+        .loras = &loras,
+        .mctx = mctx,
+        .cross = dummy_cross,
+        .n_outputs = 0,
+        .cb = null,
+        .res = &res,
+    };
+
+    try llama.llama_model_build_graph(&model, params);
+    try std.testing.expect(res.t_logits != null);
+
+    const n_nodes: usize = @intCast(cgraph.graph.n_nodes);
+    var set_rows_count: usize = 0;
+    var rope_count: usize = 0;
+    var repeat_count: usize = 0;
+    var rope_to_k_cache_count: usize = 0;
+
+    for (cgraph.graph.nodes[0..n_nodes]) |t| {
+        switch (t.*.op) {
+            .ROPE => rope_count += 1,
+            .REPEAT => repeat_count += 1,
+            .SET_ROWS => {
+                set_rows_count += 1;
+                if (tensorHasAncestorOp(t.*.src[0], .ROPE, 5)) {
+                    rope_to_k_cache_count += 1;
+                }
+            },
+            else => {},
+        }
+    }
+
+    try std.testing.expect(set_rows_count >= 2);
+    try std.testing.expect(rope_count >= 2);
+    try std.testing.expect(repeat_count >= 1);
+    try std.testing.expect(rope_to_k_cache_count >= 1);
+}
+
+test "deepseek2 builder: MLA path uses absorbed wk_b and wv_b without repeat or SET_ROWS" {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+
+    const ggml_ctx = try ggml.ggml_init(allocator, .{ .mem_size = 32 * 1024 * 1024, .no_alloc = false, .pool_allocator = null });
+    defer ggml.ggml_free(ggml_ctx);
+
+    var cgraph = try ggml.ggml_cgraph.init(allocator, 4096);
+    defer cgraph.deinit(allocator);
+
+    var res = llama.llm_graph_result{
+        .t_tokens = null,
+        .t_pos = null,
+        .t_rs_copy = null,
+        .t_logits = null,
+        .t_embd = null,
+        .t_embd_pooled = null,
+        .t_attn_scale = null,
+        .gf = &cgraph,
+        .ctx = ggml_ctx,
+        .inputs = null,
+        .max_nodes = 4096,
+    };
+
+    var hparams = std.mem.zeroes(llama.llama_hparams);
+    hparams.n_embd = 8;
+    hparams.n_layer = 1;
+    hparams.n_layer_dense_lead = 0;
+    hparams.n_rot = 2;
+    hparams.n_embd_head_k = 4;
+    hparams.n_embd_head_v = 4;
+    hparams.n_embd_head_k_mla = 4;
+    hparams.n_embd_head_v_mla = 4;
+    hparams.n_lora_kv = 3;
+    hparams.n_head_arr[0] = 2;
+    hparams.n_head_kv_arr[0] = 2;
+    hparams.n_expert = 4;
+    hparams.n_expert_used = 2;
+    hparams.f_norm_rms_eps = 1e-6;
+    hparams.f_norm_eps = 1e-5;
+    hparams.f_attn_temp_scale = 0.0;
+    hparams.rope_yarn_log_mul = 0.0;
+    hparams.expert_gating_func = @intFromEnum(llama.llama_expert_gating_func_type.LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX);
+
+    var dummy_cb_user_data: ggml.ggml_cb_user_data_struct = undefined;
+
+    const cparams = llama.llama_cparams{
+        .n_ctx = 16,
+        .n_ctx_seq = 16,
+        .n_batch = 0,
+        .n_ubatch = 0,
+        .n_seq_max = 0,
+        .n_threads = 0,
+        .n_threads_batch = 0,
+        .rope_freq_base = 10000.0,
+        .rope_freq_scale = 1.0,
+        .n_ctx_orig_yarn = 0,
+        .yarn_ext_factor = 0.0,
+        .yarn_attn_factor = 0.0,
+        .yarn_beta_fast = 0.0,
+        .yarn_beta_slow = 0.0,
+        .embeddings = false,
+        .causal_attn = true,
+        .offload_kqv = false,
+        .flash_attn = false,
+        .no_perf = false,
+        .warmup = false,
+        .op_offload = false,
+        .kv_unified = false,
+        .pooling_type = .LLAMA_POOLING_TYPE_NONE,
+        .cb_eval = null,
+        .cb_eval_user_data = &dummy_cb_user_data,
+    };
+
+    var tokens = [_]i32{ 1, 2 };
+    var pos = [_]i32{ 0, 1 };
+    var ubatch = std.mem.zeroes(llama.llama_ubatch);
+    ubatch.n_tokens = 2;
+    ubatch.n_seq_tokens = 2;
+    ubatch.n_seqs = 1;
+    ubatch.token = &tokens[0];
+    ubatch.pos = pos[0..].ptr;
+
+    const vocab: i64 = 8;
+    const n_embd: i64 = @intCast(hparams.n_embd);
+    const n_ff: i64 = 16;
+    const qk_nope_dim: i64 = @as(i64, @intCast(hparams.n_embd_head_k_mla - hparams.n_rot));
+    const kv_rank: i64 = @intCast(hparams.n_lora_kv);
+    const n_head: i64 = @intCast(hparams.n_head_arr[0]);
+    const mla_v_dim: i64 = @as(i64, @intCast(hparams.n_embd_head_v_mla)) * n_head;
+
+    const tok_embd = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, n_embd, vocab);
+    const output = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, n_embd, vocab);
+
+    const attn_norm = ggml.ggml_new_tensor_1d(ggml_ctx, .F32, n_embd);
+    const q_a_norm = ggml.ggml_new_tensor_1d(ggml_ctx, .F32, n_embd);
+    const kv_a_norm = ggml.ggml_new_tensor_1d(ggml_ctx, .F32, kv_rank);
+
+    const wq_a = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, n_embd, n_embd);
+    const wq_b = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, n_embd, n_embd);
+    const wkv_a_mqa = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, n_embd, kv_rank + @as(i64, @intCast(hparams.n_rot)));
+    const wk_b = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, qk_nope_dim, kv_rank);
+    const wv_b = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, kv_rank * n_head, mla_v_dim);
+    const wo = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, mla_v_dim, n_embd);
+
+    const ffn_norm = ggml.ggml_new_tensor_1d(ggml_ctx, .F32, n_embd);
+    const gate_inp = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, n_embd, @intCast(hparams.n_expert));
+    const up_exps = ggml.ggml_new_tensor_3d(ggml_ctx, .F32, n_embd, n_ff, @intCast(hparams.n_expert));
+    const gate_exps = ggml.ggml_new_tensor_3d(ggml_ctx, .F32, n_embd, n_ff, @intCast(hparams.n_expert));
+    const down_exps = ggml.ggml_new_tensor_3d(ggml_ctx, .F32, n_ff, n_embd, @intCast(hparams.n_expert));
+    const up_shexp = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, n_embd, n_ff);
+    const gate_shexp = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, n_embd, n_ff);
+    const down_shexp = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, n_ff, n_embd);
+
+    var layer = std.mem.zeroes(llama.llama_layer_struct);
+    layer.attn_norm = attn_norm;
+    layer.wq_a = wq_a;
+    layer.attn_q_a_norm = q_a_norm;
+    layer.wq_b = wq_b;
+    layer.wkv_a_mqa = wkv_a_mqa;
+    layer.attn_kv_a_norm = kv_a_norm;
+    layer.wk_b = wk_b;
+    layer.wv_b = wv_b;
+    layer.wo = wo;
+    layer.ffn_norm = ffn_norm;
+    layer.ffn_gate_inp = gate_inp;
+    layer.ffn_up_exps = up_exps;
+    layer.ffn_gate_exps = gate_exps;
+    layer.ffn_down_exps = down_exps;
+    layer.ffn_up_shexp = up_shexp;
+    layer.ffn_gate_shexp = gate_shexp;
+    layer.ffn_down_shexp = down_shexp;
+
+    var layers = [_]llama.llama_layer_struct{layer};
+
+    var model: llama_model_repr = undefined;
+    model.arch = .LLM_ARCH_DEEPSEEK2;
+    model.type = 0;
+    model.name = null;
+    model.tok_embd = tok_embd;
+    model.type_embd = null;
+    model.pos_embd = null;
+    model.tok_norm = null;
+    model.tok_norm_b = null;
+    model.output_norm = ggml.ggml_new_tensor_1d(ggml_ctx, .F32, n_embd);
+    model.output_norm_b = null;
+    model.layers = layers[0..];
+    model.output = output;
+    model.output_b = null;
+    model.output_norm_enc = null;
+
+    var dummy_sched_storage: ggml.ggml_backend_sched_struct = undefined;
+    const dummy_sched: ggml.ggml_backend_sched_t = &dummy_sched_storage;
+
+    var dummy_backend_storage: ggml.ggml_backend_struct = undefined;
+    const dummy_backend: ggml.ggml_backend_t = &dummy_backend_storage;
+
+    var dummy_mctx_storage: llama.llama_memory_context_i_struct = .{};
+    const dummy_mctx: llama.llama_memory_context_i = &dummy_mctx_storage;
+
+    var dummy_cross_storage: llama.llama_cross_struct = undefined;
+    const dummy_cross: llama.llama_cross = &dummy_cross_storage;
+
+    var alloc_copy = allocator;
+    var cvec = llama.llama_adapter_cvec_init(&alloc_copy, 0, 0);
+    defer llama.llama_adapter_cvec_deinit(&cvec);
+
+    var loras = llama.llama_adapter_loras.init(allocator);
+    defer loras.deinit();
+
+    const params = llama.llm_graph_params{
+        .arch = .LLM_ARCH_DEEPSEEK2,
+        .hparams = hparams,
+        .cparams = cparams,
+        .ubatch = ubatch,
+        .gtype = .LLM_GRAPH_TYPE_DEFAULT,
+        .sched = dummy_sched,
+        .backend_cpu = dummy_backend,
+        .cvec = &cvec,
+        .loras = &loras,
+        .mctx = dummy_mctx,
+        .cross = dummy_cross,
+        .n_outputs = 0,
+        .cb = null,
+        .res = &res,
+    };
+
+    try llama.llama_model_build_graph(&model, params);
+    try std.testing.expect(res.t_logits != null);
+
+    const n_nodes: usize = @intCast(cgraph.graph.n_nodes);
+    var set_rows_count: usize = 0;
+    var rope_count: usize = 0;
+    var repeat_count: usize = 0;
+    var wk_b_mul_count: usize = 0;
+    var wv_b_mul_count: usize = 0;
+
+    for (cgraph.graph.nodes[0..n_nodes]) |t| {
+        switch (t.*.op) {
+            .ROPE => rope_count += 1,
+            .REPEAT => repeat_count += 1,
+            .SET_ROWS => set_rows_count += 1,
+            .MUL_MAT => {
+                if (tensorUsesSource(t, wk_b)) {
+                    wk_b_mul_count += 1;
+                }
+                if (tensorUsesSource(t, wv_b)) {
+                    wv_b_mul_count += 1;
+                }
+            },
+            else => {},
+        }
+    }
+
+    try std.testing.expect(rope_count >= 2);
+    try std.testing.expectEqual(@as(usize, 0), repeat_count);
+    try std.testing.expectEqual(@as(usize, 0), set_rows_count);
+    try std.testing.expect(wk_b_mul_count >= 1);
+    try std.testing.expect(wv_b_mul_count >= 1);
 }

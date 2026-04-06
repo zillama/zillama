@@ -3,6 +3,7 @@
 
 const ggml = @import("ggml");
 const std = @import("std");
+const env_compat = @import("env_compat.zig");
 const llama = @import("llama.zig");
 const kv_cache_mod = @import("kv_cache.zig");
 
@@ -24,6 +25,11 @@ const llm_norm_type = llama.llm_norm_type;
 const llm_ffn_op_type = llama.llm_ffn_op_type;
 const llm_ffn_gate_type = llama.llm_ffn_gate_type;
 const llama_expert_gating_func_type = llama.llama_expert_gating_func_type;
+
+const kv_cache_guard_log = struct {
+    var warned_invalid_metadata: bool = false;
+    var warned_invalid_layout: bool = false;
+};
 
 // Ported from vendor/llama.cpp/src/llama-graph.cpp: `llm_graph_context::build_norm`
 pub fn build_norm_impl(
@@ -216,15 +222,18 @@ pub fn build_rs_impl(
     gctx.gf.build_forward_expand(output_states) catch unreachable;
 
     // Copy extra states (n_seqs..n_rs) back into the cache slice.
-    const states_extra = ggml.ggml_get_rows(ctx0, states, state_copy_extra);
-    const dst_extra = ggml.ggml_view_1d(
-        ctx0,
-        s,
-        @as(i64, @intCast(state_size)) * (@as(i64, @intCast(n_rs)) - @as(i64, @intCast(n_seqs))),
-        (@as(usize, @intCast(rs_head)) + @as(usize, @intCast(n_seqs))) * @as(usize, @intCast(state_size)) * s.*.type_.type_size(),
-    );
-    const extra_cpy = ggml.ggml_cpy(ctx0, states_extra, dst_extra);
-    gctx.gf.build_forward_expand(extra_cpy) catch unreachable;
+    const extra_rows: i64 = @as(i64, @intCast(n_rs)) - @as(i64, @intCast(n_seqs));
+    if (extra_rows > 0) {
+        const states_extra = ggml.ggml_get_rows(ctx0, states, state_copy_extra);
+        const dst_extra = ggml.ggml_view_1d(
+            ctx0,
+            s,
+            @as(i64, @intCast(state_size)) * extra_rows,
+            (@as(usize, @intCast(rs_head)) + @as(usize, @intCast(n_seqs))) * @as(usize, @intCast(state_size)) * s.*.type_.type_size(),
+        );
+        const extra_cpy = ggml.ggml_cpy(ctx0, states_extra, dst_extra);
+        gctx.gf.build_forward_expand(extra_cpy) catch unreachable;
+    }
 
     return output_states;
 }
@@ -267,31 +276,31 @@ pub fn build_attn_impl(
     const n_head: i64 = q.*.dims[2];
 
     // DEBUG: Trace Q tensor dimensions after permute
-    if (std.posix.getenv("ZILLAMA_TRACE_Q_PERMUTE") != null and n_tokens == 5 and _il == 0) {
+    if (env_compat.getenv("ZILLAMA_TRACE_Q_PERMUTE") != null and n_tokens == 5 and _il == 0) {
         std.debug.print("[Q_PERMUTE] layer={} q_cur.dims=[{},{},{},{}] -> q.dims=[{},{},{},{}]\n", .{
-            _il, q_cur.*.dims[0], q_cur.*.dims[1], q_cur.*.dims[2], q_cur.*.dims[3],
-            q.*.dims[0], q.*.dims[1], q.*.dims[2], q.*.dims[3],
+            _il,         q_cur.*.dims[0], q_cur.*.dims[1], q_cur.*.dims[2], q_cur.*.dims[3],
+            q.*.dims[0], q.*.dims[1],     q.*.dims[2],     q.*.dims[3],
         });
         std.debug.print("[Q_PERMUTE] q_cur.strides=[{},{},{},{}] -> q.strides=[{},{},{},{}]\n", .{
             q_cur.*.strides[0], q_cur.*.strides[1], q_cur.*.strides[2], q_cur.*.strides[3],
-            q.*.strides[0], q.*.strides[1], q.*.strides[2], q.*.strides[3],
+            q.*.strides[0],     q.*.strides[1],     q.*.strides[2],     q.*.strides[3],
         });
     }
 
     // Optional per-layer KV cache wiring.
     // The runtime passes a tagged memory context via `gctx.mctx`.
     var n_past: i32 = 0;
-    if (std.posix.getenv("ZILLAMA_TRACE_KV_CACHE") != null) {
-        std.debug.print("[KV_CACHE_BEFORE_CHECK] _il={} mctx={any} t_pos={any}\n", .{_il, gctx.mctx != null, gctx.res.t_pos != null});
+    if (env_compat.getenv("ZILLAMA_TRACE_KV_CACHE") != null) {
+        std.debug.print("[KV_CACHE_BEFORE_CHECK] _il={} mctx={any} t_pos={any}\n", .{ _il, gctx.mctx != null, gctx.res.t_pos != null });
     }
     if (gctx.mctx != null and _il >= 0 and gctx.res.t_pos != null) {
         const mctx = gctx.mctx.?;
-        if (std.posix.getenv("ZILLAMA_TRACE_KV_CACHE") != null) {
-            std.debug.print("[KV_CACHE_ENTRY] mctx.kind={any} mctx.kv={any}\n", .{mctx.kind, mctx.kv != null});
+        if (env_compat.getenv("ZILLAMA_TRACE_KV_CACHE") != null) {
+            std.debug.print("[KV_CACHE_ENTRY] mctx.kind={any} mctx.kv={any}\n", .{ mctx.kind, mctx.kv != null });
         }
         switch (mctx.kind) {
             .kv_cache, .hybrid => if (mctx.kv) |kv_ptr| {
-                if (std.posix.getenv("ZILLAMA_TRACE_KV_CACHE") != null) {
+                if (env_compat.getenv("ZILLAMA_TRACE_KV_CACHE") != null) {
                     std.debug.print("[KV_CACHE_ENTER] Entered KV cache code path\n", .{});
                 }
                 const kv_cache: *kv_cache_mod.KvCache = @ptrCast(@alignCast(kv_ptr));
@@ -301,114 +310,161 @@ pub fn build_attn_impl(
                     // The index tensor for set_rows is the position input.
                     const idx = gctx.res.t_pos.?;
 
-                    // The KV cache is stored in a flattened layout to match vendor:
-                    // cache.{k,v}[il] shape: [head_dim*n_head_kv, n_ctx, 1].
-                    // Our incoming K/V (after permute above) have shape: [head_dim, n_tokens, n_head_kv, 1].
-                    // Flatten to [head_dim*n_head_kv, n_tokens, 1] before set_rows.
                     const head_dim: i64 = kv_cache.head_dim;
                     const n_head_kv: i64 = kv_cache.n_head_kv;
-                    const n_embd_kv: i64 = head_dim * n_head_kv;
+                    const n_kv: i64 = kv_cache.n_ctx;
+                    const k_cache = kv_cache.k[il];
+                    const v_cache = kv_cache.v[il];
 
-                    const n_tokens_kv: i64 = k_cur.*.dims[2];
-                    std.debug.assert(k_cur.*.dims[0] == head_dim);
-                    std.debug.assert(k_cur.*.dims[1] == n_head_kv);
-                    std.debug.assert(v_cur.*.dims[0] == head_dim);
-                    std.debug.assert(v_cur.*.dims[1] == n_head_kv);
+                    const n_embd_kv_opt: ?i64 = blk: {
+                        if (head_dim <= 0 or n_head_kv <= 0 or n_kv <= 0) {
+                            if (!kv_cache_guard_log.warned_invalid_metadata) {
+                                kv_cache_guard_log.warned_invalid_metadata = true;
+                                std.log.warn(
+                                    "Skipping KV cache wiring due to invalid metadata (layer={}, head_dim={}, n_head_kv={}, n_ctx={}, n_layer={})",
+                                    .{ il, head_dim, n_head_kv, n_kv, kv_cache.n_layer },
+                                );
+                            }
+                            break :blk null;
+                        }
 
-                    // Materialize contiguous layout for the update slice.
-                    // Important: flatten combines (head_dim * n_head_kv) as the leading
-                    // dimension, so we must flatten using the pre-permute layout
-                    // [head_dim, n_head_kv, n_tokens].
-                    const k_upd_cont = ggml.ggml_cont(ctx0, k_cur);
-                    const v_upd_cont = ggml.ggml_cont(ctx0, v_cur);
-
-                    // Match vendor: use 2D reshape [n_embd_kv, n_tokens] instead of 3D [n_embd_kv, n_tokens, 1]
-                    // See vendor/llama.cpp/src/llama-kv-cache.cpp:cpy_k() line 18
-                    const k_upd_flat = ggml.ggml_view_2d(ctx0, k_upd_cont, n_embd_kv, n_tokens_kv, k_upd_cont.*.strides[2], 0);
-                    const v_upd_flat = ggml.ggml_view_2d(ctx0, v_upd_cont, n_embd_kv, n_tokens_kv, v_upd_cont.*.strides[2], 0);
-
-                    // NOTE: SET_ROWS requires source to be FP32 and handles type conversion to destination internally
-                    // See ggml.zig:454 assertion: b.*.type_ == ggml_type.F32
-
-                    // Debug: trace SET_ROWS inputs
-                    if (std.posix.getenv("ZILLAMA_TRACE_SET_ROWS_SHAPES") != null and il == 0 and n_tokens_kv <= 5) {
-                        std.debug.print("[SET_ROWS_SHAPES] layer={} n_tokens_kv={}\n", .{il, n_tokens_kv});
-                        std.debug.print("[SET_ROWS_SHAPES] k_cur:       dims=[{},{},{},{}] strides=[{},{},{},{}]\n", .{
-                            k_cur.*.dims[0], k_cur.*.dims[1], k_cur.*.dims[2], k_cur.*.dims[3],
-                            k_cur.*.strides[0], k_cur.*.strides[1], k_cur.*.strides[2], k_cur.*.strides[3],
-                        });
-                        std.debug.print("[SET_ROWS_SHAPES] k_upd_cont:  dims=[{},{},{},{}] strides=[{},{},{},{}]\n", .{
-                            k_upd_cont.*.dims[0], k_upd_cont.*.dims[1], k_upd_cont.*.dims[2], k_upd_cont.*.dims[3],
-                            k_upd_cont.*.strides[0], k_upd_cont.*.strides[1], k_upd_cont.*.strides[2], k_upd_cont.*.strides[3],
-                        });
-                        std.debug.print("[SET_ROWS_SHAPES] k_upd_flat:  dims=[{},{},{},{}] strides=[{},{},{},{}]\n", .{
-                            k_upd_flat.*.dims[0], k_upd_flat.*.dims[1], k_upd_flat.*.dims[2], k_upd_flat.*.dims[3],
-                            k_upd_flat.*.strides[0], k_upd_flat.*.strides[1], k_upd_flat.*.strides[2], k_upd_flat.*.strides[3],
-                        });
-                        std.debug.print("[SET_ROWS_SHAPES] cache.k[{}]:  dims=[{},{},{},{}] strides=[{},{},{},{}]\n", .{
-                            il,
-                            kv_cache.k[il].dims[0], kv_cache.k[il].dims[1], kv_cache.k[il].dims[2], kv_cache.k[il].dims[3],
-                            kv_cache.k[il].strides[0], kv_cache.k[il].strides[1], kv_cache.k[il].strides[2], kv_cache.k[il].strides[3],
-                        });
-                        std.debug.print("[SET_ROWS_SHAPES] idx:         dims=[{},{},{},{}] type={s}\n", .{
-                            idx.*.dims[0], idx.*.dims[1], idx.*.dims[2], idx.*.dims[3],
-                            @tagName(idx.*.type_),
-                        });
-                    }
-
-                    // Update K/V caches at the provided positions.
-                    const k_cache_upd_flat = ggml.ggml_set_rows(ctx0, kv_cache.k[il], k_upd_flat, idx);
-                    const v_cache_upd_flat = ggml.ggml_set_rows(ctx0, kv_cache.v[il], v_upd_flat, idx);
-
-                    // After cache update, attend over the full cache length.
-                    // Create 4D views that match upstream build_attn_mha expectations:
-                    // [head_dim, n_head_kv, n_ctx, 1] then permute to [head_dim, n_ctx, n_head_kv, 1].
-                    // Debug: trace cache dimensions and strides (only first layer of each phase)
-                    const trace_kv = struct {
-                        var last_n_tokens: i64 = -1;
-                        var count_per_phase: u32 = 0;
+                        break :blk std.math.mul(i64, head_dim, n_head_kv) catch {
+                            if (!kv_cache_guard_log.warned_invalid_metadata) {
+                                kv_cache_guard_log.warned_invalid_metadata = true;
+                                std.log.warn(
+                                    "Skipping KV cache wiring due to overflowed metadata (layer={}, head_dim={}, n_head_kv={})",
+                                    .{ il, head_dim, n_head_kv },
+                                );
+                            }
+                            break :blk null;
+                        };
                     };
 
-                    if (std.posix.getenv("ZILLAMA_TRACE_KV_CACHE") != null) {
-                        // Reset counter when n_tokens changes (new phase)
-                        if (trace_kv.last_n_tokens != n_tokens_kv) {
-                            trace_kv.last_n_tokens = n_tokens_kv;
-                            trace_kv.count_per_phase = 0;
-                        }
+                    if (n_embd_kv_opt) |n_embd_kv| {
+                        if (k_cache.dims[0] < n_embd_kv or v_cache.dims[0] < n_embd_kv or
+                            k_cache.strides[2] == 0 or v_cache.strides[2] == 0)
+                        {
+                            if (!kv_cache_guard_log.warned_invalid_layout) {
+                                kv_cache_guard_log.warned_invalid_layout = true;
+                                std.log.warn(
+                                    "Skipping KV cache wiring due to invalid tensor layout (layer={}, k_dims0={}, v_dims0={}, expected_embd_kv={}, k_stride2={}, v_stride2={})",
+                                    .{ il, k_cache.dims[0], v_cache.dims[0], n_embd_kv, k_cache.strides[2], v_cache.strides[2] },
+                                );
+                            }
+                        } else {
 
-                        // Only trace first layer of each phase
-                        if (trace_kv.count_per_phase == 0) {
-                            trace_kv.count_per_phase += 1;
-                            std.debug.print("[KV_CACHE_PHASE] n_tokens_kv={} layer={} head_dim={} n_head_kv={}\n", .{n_tokens_kv, il, head_dim, n_head_kv});
-                            std.debug.print("[KV_CACHE_PHASE] cache.k dims=[{},{},{},{}] strides=[{},{},{},{}]\n", .{
-                                kv_cache.k[il].dims[0], kv_cache.k[il].dims[1], kv_cache.k[il].dims[2], kv_cache.k[il].dims[3],
-                                kv_cache.k[il].strides[0], kv_cache.k[il].strides[1], kv_cache.k[il].strides[2], kv_cache.k[il].strides[3],
-                            });
+                            // The KV cache is stored in a flattened layout to match vendor:
+                            // cache.{k,v}[il] shape: [head_dim*n_head_kv, n_ctx, 1].
+                            // Our incoming K/V (after permute above) have shape: [head_dim, n_tokens, n_head_kv, 1].
+                            // Flatten to [head_dim*n_head_kv, n_tokens, 1] before set_rows.
+
+                            const n_tokens_kv: i64 = k_cur.*.dims[2];
+                            std.debug.assert(k_cur.*.dims[0] == head_dim);
+                            std.debug.assert(k_cur.*.dims[1] == n_head_kv);
+                            std.debug.assert(v_cur.*.dims[0] == head_dim);
+                            std.debug.assert(v_cur.*.dims[1] == n_head_kv);
+
+                            // Materialize contiguous layout for the update slice.
+                            // Important: flatten combines (head_dim * n_head_kv) as the leading
+                            // dimension, so we must flatten using the pre-permute layout
+                            // [head_dim, n_head_kv, n_tokens].
+                            const k_upd_cont = ggml.ggml_cont(ctx0, k_cur);
+                            const v_upd_cont = ggml.ggml_cont(ctx0, v_cur);
+
+                            // Match vendor: use 2D reshape [n_embd_kv, n_tokens] instead of 3D [n_embd_kv, n_tokens, 1]
+                            // See vendor/llama.cpp/src/llama-kv-cache.cpp:cpy_k() line 18
+                            const k_upd_flat = ggml.ggml_view_2d(ctx0, k_upd_cont, n_embd_kv, n_tokens_kv, k_upd_cont.*.strides[2], 0);
+                            const v_upd_flat = ggml.ggml_view_2d(ctx0, v_upd_cont, n_embd_kv, n_tokens_kv, v_upd_cont.*.strides[2], 0);
+
+                            // NOTE: SET_ROWS requires source to be FP32 and handles type conversion to destination internally
+                            // See ggml.zig:454 assertion: b.*.type_ == ggml_type.F32
+
+                            // Debug: trace SET_ROWS inputs
+                            if (env_compat.getenv("ZILLAMA_TRACE_SET_ROWS_SHAPES") != null and il == 0 and n_tokens_kv <= 5) {
+                                std.debug.print("[SET_ROWS_SHAPES] layer={} n_tokens_kv={}\n", .{ il, n_tokens_kv });
+                                std.debug.print("[SET_ROWS_SHAPES] k_cur:       dims=[{},{},{},{}] strides=[{},{},{},{}]\n", .{
+                                    k_cur.*.dims[0],    k_cur.*.dims[1],    k_cur.*.dims[2],    k_cur.*.dims[3],
+                                    k_cur.*.strides[0], k_cur.*.strides[1], k_cur.*.strides[2], k_cur.*.strides[3],
+                                });
+                                std.debug.print("[SET_ROWS_SHAPES] k_upd_cont:  dims=[{},{},{},{}] strides=[{},{},{},{}]\n", .{
+                                    k_upd_cont.*.dims[0],    k_upd_cont.*.dims[1],    k_upd_cont.*.dims[2],    k_upd_cont.*.dims[3],
+                                    k_upd_cont.*.strides[0], k_upd_cont.*.strides[1], k_upd_cont.*.strides[2], k_upd_cont.*.strides[3],
+                                });
+                                std.debug.print("[SET_ROWS_SHAPES] k_upd_flat:  dims=[{},{},{},{}] strides=[{},{},{},{}]\n", .{
+                                    k_upd_flat.*.dims[0],    k_upd_flat.*.dims[1],    k_upd_flat.*.dims[2],    k_upd_flat.*.dims[3],
+                                    k_upd_flat.*.strides[0], k_upd_flat.*.strides[1], k_upd_flat.*.strides[2], k_upd_flat.*.strides[3],
+                                });
+                                std.debug.print("[SET_ROWS_SHAPES] cache.k[{}]:  dims=[{},{},{},{}] strides=[{},{},{},{}]\n", .{
+                                    il,
+                                    k_cache.dims[0],
+                                    k_cache.dims[1],
+                                    k_cache.dims[2],
+                                    k_cache.dims[3],
+                                    k_cache.strides[0],
+                                    k_cache.strides[1],
+                                    k_cache.strides[2],
+                                    k_cache.strides[3],
+                                });
+                                std.debug.print("[SET_ROWS_SHAPES] idx:         dims=[{},{},{},{}] type={s}\n", .{
+                                    idx.*.dims[0],         idx.*.dims[1], idx.*.dims[2], idx.*.dims[3],
+                                    @tagName(idx.*.type_),
+                                });
+                            }
+
+                            // Update K/V caches at the provided positions.
+                            const k_cache_upd_flat = ggml.ggml_set_rows(ctx0, k_cache, k_upd_flat, idx);
+                            const v_cache_upd_flat = ggml.ggml_set_rows(ctx0, v_cache, v_upd_flat, idx);
+
+                            // After cache update, attend over the full cache length.
+                            // Create 4D views that match upstream build_attn_mha expectations:
+                            // [head_dim, n_head_kv, n_ctx, 1] then permute to [head_dim, n_ctx, n_head_kv, 1].
+                            // Debug: trace cache dimensions and strides (only first layer of each phase)
+                            const trace_kv = struct {
+                                var last_n_tokens: i64 = -1;
+                                var count_per_phase: u32 = 0;
+                            };
+
+                            if (env_compat.getenv("ZILLAMA_TRACE_KV_CACHE") != null) {
+                                // Reset counter when n_tokens changes (new phase)
+                                if (trace_kv.last_n_tokens != n_tokens_kv) {
+                                    trace_kv.last_n_tokens = n_tokens_kv;
+                                    trace_kv.count_per_phase = 0;
+                                }
+
+                                // Only trace first layer of each phase
+                                if (trace_kv.count_per_phase == 0) {
+                                    trace_kv.count_per_phase += 1;
+                                    std.debug.print("[KV_CACHE_PHASE] n_tokens_kv={} layer={} head_dim={} n_head_kv={}\n", .{ n_tokens_kv, il, head_dim, n_head_kv });
+                                    std.debug.print("[KV_CACHE_PHASE] cache.k dims=[{},{},{},{}] strides=[{},{},{},{}]\n", .{
+                                        k_cache.dims[0],    k_cache.dims[1],    k_cache.dims[2],    k_cache.dims[3],
+                                        k_cache.strides[0], k_cache.strides[1], k_cache.strides[2], k_cache.strides[3],
+                                    });
+                                }
+                            }
+
+                            const cache_type_size: usize = k_cache.*.type_.type_size();
+                            const nb1: usize = @as(usize, @intCast(head_dim)) * cache_type_size;
+                            const nb2: usize = @as(usize, @intCast(n_embd_kv)) * cache_type_size;
+                            const nb3: usize = k_cache.*.strides[2];
+
+                            if (env_compat.getenv("ZILLAMA_TRACE_KV_CACHE") != null and trace_kv.count_per_phase == 1) {
+                                std.debug.print("[KV_CACHE_PHASE] cache_type_size={} nb1={} nb2={} nb3={}\n", .{ cache_type_size, nb1, nb2, nb3 });
+                            }
+
+                            // Attend over the full KV cache capacity (n_ctx). This matches vendor behavior
+                            // and ensures decode can see all past tokens (n_past is applied via diag_mask).
+                            const k_cache_view = ggml.ggml_view_4d(ctx0, k_cache_upd_flat, head_dim, n_head_kv, n_kv, 1, nb1, nb2, nb3, 0);
+                            const v_cache_view = ggml.ggml_view_4d(ctx0, v_cache_upd_flat, head_dim, n_head_kv, n_kv, 1, nb1, nb2, nb3, 0);
+
+                            k_seq = ggml.ggml_permute(ctx0, k_cache_view, 0, 2, 1, 3);
+                            v_seq = ggml.ggml_permute(ctx0, v_cache_view, 0, 2, 1, 3);
+
+                            // For incremental decoding the CLI sets `pos[0] = n_past`.
+                            // We store n_past in DIAG_MASK_INF op_params at runtime.
+                            // Default to 0 here; caller may patch before execution.
+                            n_past = 0;
                         }
                     }
-
-                    const cache_type_size: usize = kv_cache.k[il].*.type_.type_size();
-                    const nb1: usize = @as(usize, @intCast(head_dim)) * cache_type_size;
-                    const nb2: usize = @as(usize, @intCast(n_embd_kv)) * cache_type_size;
-                    const nb3: usize = kv_cache.k[il].*.strides[2];
-
-                    if (std.posix.getenv("ZILLAMA_TRACE_KV_CACHE") != null and trace_kv.count_per_phase == 1) {
-                        std.debug.print("[KV_CACHE_PHASE] cache_type_size={} nb1={} nb2={} nb3={}\n", .{cache_type_size, nb1, nb2, nb3});
-                    }
-
-                    // Attend over the full KV cache capacity (n_ctx). This matches vendor behavior
-                    // and ensures decode can see all past tokens (n_past is applied via diag_mask).
-                    const n_kv: i64 = kv_cache.n_ctx;
-                    const k_cache_view = ggml.ggml_view_4d(ctx0, k_cache_upd_flat, head_dim, n_head_kv, n_kv, 1, nb1, nb2, nb3, 0);
-                    const v_cache_view = ggml.ggml_view_4d(ctx0, v_cache_upd_flat, head_dim, n_head_kv, n_kv, 1, nb1, nb2, nb3, 0);
-
-                    k_seq = ggml.ggml_permute(ctx0, k_cache_view, 0, 2, 1, 3);
-                    v_seq = ggml.ggml_permute(ctx0, v_cache_view, 0, 2, 1, 3);
-
-                    // For incremental decoding the CLI sets `pos[0] = n_past`.
-                    // We store n_past in DIAG_MASK_INF op_params at runtime.
-                    // Default to 0 here; caller may patch before execution.
-                    n_past = 0;
                 }
             },
             else => {},
@@ -433,12 +489,12 @@ pub fn build_attn_impl(
     kq.mul_mat_set_prec(.F32);
 
     // DEBUG: Trace kq tensor dimensions and operation type
-    if (std.posix.getenv("ZILLAMA_CHECK_KQ_OUTPUT") != null and n_tokens == 5 and _il == 0) {
+    if (env_compat.getenv("ZILLAMA_CHECK_KQ_OUTPUT") != null and n_tokens == 5 and _il == 0) {
         std.debug.print("[KQ_DIMS] layer={} kq.dims=[{},{},{},{}] op={}\n", .{
             _il, kq.*.dims[0], kq.*.dims[1], kq.*.dims[2], kq.*.dims[3], kq.*.op,
         });
         std.debug.print("[KQ_DIMS] q.dims=[{},{},{},{}] k_seq.dims=[{},{},{},{}]\n", .{
-            q.*.dims[0], q.*.dims[1], q.*.dims[2], q.*.dims[3],
+            q.*.dims[0],     q.*.dims[1],     q.*.dims[2],     q.*.dims[3],
             k_seq.*.dims[0], k_seq.*.dims[1], k_seq.*.dims[2], k_seq.*.dims[3],
         });
         std.debug.print("[KQ_DIMS] kq.strides=[{},{},{},{}]\n", .{
@@ -473,7 +529,7 @@ pub fn build_attn_impl(
     cur = ggml.ggml_cont_2d(ctx0, cur, d * n_head, n_tokens);
 
     // DEBUG: Trace attention output dimensions
-    if (std.posix.getenv("ZILLAMA_CHECK_ATTN_BLOCK_OUTPUT") != null and n_tokens == 5 and _il == 0) {
+    if (env_compat.getenv("ZILLAMA_CHECK_ATTN_BLOCK_OUTPUT") != null and n_tokens == 5 and _il == 0) {
         std.debug.print("[ATTN_OUT_DIMS] layer={} cur.dims=[{},{},{},{}] d={} n_head={}\n", .{
             _il, cur.*.dims[0], cur.*.dims[1], cur.*.dims[2], cur.*.dims[3], d, n_head,
         });
@@ -984,4 +1040,434 @@ fn _llm_graph_cb_noop(ubatch: *const llama_ubatch, cur: *ggml.ggml_tensor, name:
     _ = cur;
     _ = name;
     _ = il;
+}
+
+fn tensorHasAncestorOpForTest(tensor_opt: ?*ggml.ggml_tensor, wanted: ggml.ggml_op, depth: usize) bool {
+    const tensor = tensor_opt orelse return false;
+    if (tensor.*.op == wanted) return true;
+    if (depth == 0) return false;
+
+    for (tensor.*.src[0..ggml.GGML_MAX_SRC]) |src| {
+        if (tensorHasAncestorOpForTest(src, wanted, depth - 1)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+test "graph: build_attn_impl kv-cache GQA avoids repeat and preserves grouped KV heads" {
+    const allocator = std.testing.allocator;
+
+    const ggml_ctx = try ggml.ggml_init(allocator, .{
+        .mem_size = 8 * 1024 * 1024,
+        .no_alloc = false,
+        .pool_allocator = null,
+    });
+    defer ggml.ggml_free(ggml_ctx);
+
+    var cgraph = try ggml.ggml_cgraph.init(allocator, 128);
+    defer cgraph.deinit(allocator);
+
+    var res = llm_graph_result{
+        .t_tokens = null,
+        .t_pos = null,
+        .t_rs_copy = null,
+        .t_logits = null,
+        .t_embd = null,
+        .t_embd_pooled = null,
+        .t_attn_scale = null,
+        .gf = &cgraph,
+        .ctx = ggml_ctx,
+        .inputs = null,
+        .max_nodes = 128,
+    };
+
+    var hparams = std.mem.zeroes(llama_hparams);
+    hparams.n_embd = 16;
+    hparams.n_layer = 1;
+    hparams.n_rot = 4;
+    hparams.n_embd_head_k = 4;
+    hparams.n_embd_head_v = 4;
+    hparams.n_head_arr[0] = 4;
+    hparams.n_head_kv_arr[0] = 2;
+    hparams.rope_type = .LLAMA_ROPE_TYPE_NORM;
+
+    var dummy_cb_user_data: ggml.ggml_cb_user_data_struct = undefined;
+    const cparams = llama_cparams{
+        .n_ctx = 8,
+        .n_ctx_seq = 8,
+        .n_batch = 0,
+        .n_ubatch = 0,
+        .n_seq_max = 0,
+        .n_threads = 0,
+        .n_threads_batch = 0,
+        .rope_freq_base = 10000.0,
+        .rope_freq_scale = 1.0,
+        .n_ctx_orig_yarn = 0,
+        .yarn_ext_factor = 0.0,
+        .yarn_attn_factor = 0.0,
+        .yarn_beta_fast = 0.0,
+        .yarn_beta_slow = 0.0,
+        .embeddings = false,
+        .causal_attn = true,
+        .offload_kqv = false,
+        .flash_attn = false,
+        .no_perf = false,
+        .warmup = false,
+        .op_offload = false,
+        .kv_unified = false,
+        .pooling_type = .LLAMA_POOLING_TYPE_NONE,
+        .cb_eval = null,
+        .cb_eval_user_data = &dummy_cb_user_data,
+    };
+
+    const ubatch = llama_ubatch{
+        .b_equal_seqs = 0,
+        .n_tokens = 2,
+        .n_seq_tokens = 2,
+        .n_seqs = 1,
+        .n_seqs_unq = 0,
+        .n_pos = 0,
+        .token = null,
+        .embd = null,
+        .pos = null,
+        .n_seq_id = null,
+        .seq_id = null,
+        .seq_id_unq = null,
+        .seq_idx = null,
+        .output = null,
+        .data = null,
+    };
+
+    var dummy_sched_storage: ggml.ggml_backend_sched_struct = undefined;
+    const dummy_sched: ggml.ggml_backend_sched_t = &dummy_sched_storage;
+
+    var dummy_backend_storage: ggml.ggml_backend_struct = undefined;
+    const dummy_backend: ggml.ggml_backend_t = &dummy_backend_storage;
+
+    var kv_cache = try kv_cache_mod.KvCache.init(allocator, ggml_ctx, 1, 8, 4, 2);
+    defer kv_cache.deinit(allocator);
+
+    var mctx_storage = llama_memory_context_i_struct{
+        .kind = .kv_cache,
+        .kv = @ptrCast(&kv_cache),
+        .rs = null,
+    };
+
+    const params = llm_graph_params{
+        .arch = .LLM_ARCH_QWEN3,
+        .hparams = hparams,
+        .cparams = cparams,
+        .ubatch = ubatch,
+        .gtype = .LLM_GRAPH_TYPE_DEFAULT,
+        .sched = dummy_sched,
+        .backend_cpu = dummy_backend,
+        .cvec = null,
+        .loras = null,
+        .mctx = &mctx_storage,
+        .cross = null,
+        .n_outputs = 0,
+        .cb = null,
+        .res = &res,
+    };
+
+    var gctx = llm_graph_context_init(params) orelse return error.TestUnexpectedResult;
+    _ = build_inp_pos_impl(&gctx);
+
+    const q_cur = ggml.ggml_new_tensor_3d(ggml_ctx, .F32, 4, 4, 2);
+    const k_cur = ggml.ggml_new_tensor_3d(ggml_ctx, .F32, 4, 2, 2);
+    const v_cur = ggml.ggml_new_tensor_3d(ggml_ctx, .F32, 4, 2, 2);
+
+    const out = build_attn_impl(&gctx, null, null, null, q_cur, k_cur, v_cur, null, null, null, 1.0, 0);
+    try std.testing.expectEqual(@as(i64, 16), out.*.dims[0]);
+    try std.testing.expectEqual(@as(i64, 2), out.*.dims[1]);
+
+    const n_nodes: usize = @intCast(cgraph.graph.n_nodes);
+    var repeat_count: usize = 0;
+    var set_rows_count: usize = 0;
+    var diag_mask_count: usize = 0;
+    var soft_max_count: usize = 0;
+    var mul_mat_count: usize = 0;
+    var kq_node: ?*ggml.ggml_tensor = null;
+    var kqv_node: ?*ggml.ggml_tensor = null;
+
+    for (cgraph.graph.nodes[0..n_nodes]) |t| {
+        switch (t.*.op) {
+            .REPEAT => repeat_count += 1,
+            .SET_ROWS => set_rows_count += 1,
+            .DIAG_MASK_INF => diag_mask_count += 1,
+            .SOFT_MAX => soft_max_count += 1,
+            .MUL_MAT => {
+                mul_mat_count += 1;
+                if (t.*.dims[0] == 8 and t.*.dims[1] == 2 and t.*.dims[2] == 4) {
+                    kq_node = t;
+                }
+                if (t.*.dims[0] == 4 and t.*.dims[1] == 2 and t.*.dims[2] == 4) {
+                    kqv_node = t;
+                }
+            },
+            else => {},
+        }
+    }
+
+    try std.testing.expectEqual(@as(usize, 0), repeat_count);
+    try std.testing.expectEqual(@as(usize, 2), set_rows_count);
+    try std.testing.expectEqual(@as(usize, 1), diag_mask_count);
+    try std.testing.expectEqual(@as(usize, 1), soft_max_count);
+    try std.testing.expectEqual(@as(usize, 2), mul_mat_count);
+    try std.testing.expect(kq_node != null);
+    try std.testing.expect(kqv_node != null);
+
+    const kq = kq_node orelse return error.TestUnexpectedResult;
+    const kq_k = kq.*.src[0] orelse return error.TestUnexpectedResult;
+    const kq_q = kq.*.src[1] orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(i64, 2), kq_k.*.dims[2]);
+    try std.testing.expectEqual(@as(i64, 4), kq_q.*.dims[2]);
+    try std.testing.expectEqual(@as(i64, 4), kq.*.dims[2]);
+
+    const kqv = kqv_node orelse return error.TestUnexpectedResult;
+    const kqv_v = kqv.*.src[0] orelse return error.TestUnexpectedResult;
+    const kqv_probs = kqv.*.src[1] orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(i64, 2), kqv_v.*.dims[2]);
+    try std.testing.expectEqual(@as(i64, 4), kqv_probs.*.dims[2]);
+    try std.testing.expectEqual(ggml.ggml_op.SOFT_MAX, kqv_probs.*.op);
+}
+
+test "graph: grouped-head decode block threads cache-backed attention into ffn and logits" {
+    const allocator = std.testing.allocator;
+
+    const ggml_ctx = try ggml.ggml_init(allocator, .{
+        .mem_size = 16 * 1024 * 1024,
+        .no_alloc = false,
+        .pool_allocator = null,
+    });
+    defer ggml.ggml_free(ggml_ctx);
+
+    var cgraph = try ggml.ggml_cgraph.init(allocator, 256);
+    defer cgraph.deinit(allocator);
+
+    var res = llm_graph_result{
+        .t_tokens = null,
+        .t_pos = null,
+        .t_rs_copy = null,
+        .t_logits = null,
+        .t_embd = null,
+        .t_embd_pooled = null,
+        .t_attn_scale = null,
+        .gf = &cgraph,
+        .ctx = ggml_ctx,
+        .inputs = null,
+        .max_nodes = 256,
+    };
+
+    var hparams = std.mem.zeroes(llama_hparams);
+    hparams.n_embd = 16;
+    hparams.n_layer = 1;
+    hparams.n_rot = 4;
+    hparams.n_embd_head_k = 4;
+    hparams.n_embd_head_v = 4;
+    hparams.n_head_arr[0] = 4;
+    hparams.n_head_kv_arr[0] = 2;
+    hparams.f_norm_rms_eps = 1e-6;
+    hparams.rope_type = .LLAMA_ROPE_TYPE_NORM;
+
+    var dummy_cb_user_data: ggml.ggml_cb_user_data_struct = undefined;
+    const cparams = llama_cparams{
+        .n_ctx = 8,
+        .n_ctx_seq = 8,
+        .n_batch = 0,
+        .n_ubatch = 0,
+        .n_seq_max = 0,
+        .n_threads = 0,
+        .n_threads_batch = 0,
+        .rope_freq_base = 10000.0,
+        .rope_freq_scale = 1.0,
+        .n_ctx_orig_yarn = 0,
+        .yarn_ext_factor = 0.0,
+        .yarn_attn_factor = 0.0,
+        .yarn_beta_fast = 0.0,
+        .yarn_beta_slow = 0.0,
+        .embeddings = false,
+        .causal_attn = true,
+        .offload_kqv = false,
+        .flash_attn = false,
+        .no_perf = false,
+        .warmup = false,
+        .op_offload = false,
+        .kv_unified = false,
+        .pooling_type = .LLAMA_POOLING_TYPE_NONE,
+        .cb_eval = null,
+        .cb_eval_user_data = &dummy_cb_user_data,
+    };
+
+    const ubatch = llama_ubatch{
+        .b_equal_seqs = 0,
+        .n_tokens = 2,
+        .n_seq_tokens = 2,
+        .n_seqs = 1,
+        .n_seqs_unq = 0,
+        .n_pos = 0,
+        .token = null,
+        .embd = null,
+        .pos = null,
+        .n_seq_id = null,
+        .seq_id = null,
+        .seq_id_unq = null,
+        .seq_idx = null,
+        .output = null,
+        .data = null,
+    };
+
+    var dummy_sched_storage: ggml.ggml_backend_sched_struct = undefined;
+    const dummy_sched: ggml.ggml_backend_sched_t = &dummy_sched_storage;
+
+    var dummy_backend_storage: ggml.ggml_backend_struct = undefined;
+    const dummy_backend: ggml.ggml_backend_t = &dummy_backend_storage;
+
+    var kv_cache = try kv_cache_mod.KvCache.init(allocator, ggml_ctx, 1, 8, 4, 2);
+    defer kv_cache.deinit(allocator);
+
+    var mctx_storage = llama_memory_context_i_struct{
+        .kind = .kv_cache,
+        .kv = @ptrCast(&kv_cache),
+        .rs = null,
+    };
+
+    const params = llm_graph_params{
+        .arch = .LLM_ARCH_QWEN3,
+        .hparams = hparams,
+        .cparams = cparams,
+        .ubatch = ubatch,
+        .gtype = .LLM_GRAPH_TYPE_DEFAULT,
+        .sched = dummy_sched,
+        .backend_cpu = dummy_backend,
+        .cvec = null,
+        .loras = null,
+        .mctx = &mctx_storage,
+        .cross = null,
+        .n_outputs = 0,
+        .cb = null,
+        .res = &res,
+    };
+
+    var gctx = llm_graph_context_init(params) orelse return error.TestUnexpectedResult;
+    _ = build_inp_pos_impl(&gctx);
+
+    const n_embd: i64 = 16;
+    const n_tokens: i64 = 2;
+    const head_dim: i64 = 4;
+    const n_head: i64 = 4;
+    const n_head_kv: i64 = 2;
+    const ff_dim: i64 = 24;
+    const vocab: i64 = 12;
+
+    const inpL = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, n_embd, n_tokens);
+    const q_cur = ggml.ggml_new_tensor_3d(ggml_ctx, .F32, head_dim, n_head, n_tokens);
+    const k_cur = ggml.ggml_new_tensor_3d(ggml_ctx, .F32, head_dim, n_head_kv, n_tokens);
+    const v_cur = ggml.ggml_new_tensor_3d(ggml_ctx, .F32, head_dim, n_head_kv, n_tokens);
+
+    const wo = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, n_embd, n_embd);
+    const ffn_norm = ggml.ggml_new_tensor_1d(ggml_ctx, .F32, n_embd);
+    const ffn_up = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, n_embd, ff_dim);
+    const ffn_gate = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, n_embd, ff_dim);
+    const ffn_down = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, ff_dim, n_embd);
+    const output_norm = ggml.ggml_new_tensor_1d(ggml_ctx, .F32, n_embd);
+    const output = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, n_embd, vocab);
+
+    const attn_out = build_attn_impl(&gctx, null, wo, null, q_cur, k_cur, v_cur, null, null, null, 1.0, 0);
+    try std.testing.expectEqual(@as(i64, n_embd), attn_out.*.dims[0]);
+    try std.testing.expectEqual(@as(i64, n_tokens), attn_out.*.dims[1]);
+
+    const ffn_inp = ggml.ggml_add(ggml_ctx, attn_out, inpL);
+    const ffn_normed = build_norm_impl(
+        ggml_ctx,
+        ffn_inp,
+        ffn_norm,
+        null,
+        1,
+        0,
+        hparams.n_norm_groups,
+        hparams.f_norm_group_eps,
+        hparams.f_norm_eps,
+        hparams.f_norm_rms_eps,
+    );
+    const ffn_out = build_ffn_impl(
+        &gctx,
+        ffn_normed,
+        ffn_up,
+        null,
+        null,
+        ffn_gate,
+        null,
+        null,
+        ffn_down,
+        null,
+        null,
+        null,
+        @intFromEnum(llm_ffn_op_type.LLM_FFN_SILU),
+        @intFromEnum(llm_ffn_gate_type.LLM_FFN_PAR),
+        0,
+    );
+    const layer_out = ggml.ggml_add(ggml_ctx, ffn_out, ffn_inp);
+    const result_norm = build_norm_impl(
+        ggml_ctx,
+        layer_out,
+        output_norm,
+        null,
+        1,
+        -1,
+        hparams.n_norm_groups,
+        hparams.f_norm_group_eps,
+        hparams.f_norm_eps,
+        hparams.f_norm_rms_eps,
+    );
+    const logits = gctx.ctx0.build_lora_mm(output, result_norm) catch unreachable;
+    gctx.gf.build_forward_expand(logits) catch unreachable;
+
+    try std.testing.expectEqual(@as(i64, vocab), logits.*.dims[0]);
+    try std.testing.expectEqual(@as(i64, n_tokens), logits.*.dims[1]);
+
+    const n_nodes: usize = @intCast(cgraph.graph.n_nodes);
+    var repeat_count: usize = 0;
+    var set_rows_count: usize = 0;
+    var diag_mask_count: usize = 0;
+    var soft_max_count: usize = 0;
+    var mul_mat_count: usize = 0;
+    var rms_norm_count: usize = 0;
+    var add_count: usize = 0;
+    var silu_count: usize = 0;
+    var mul_count: usize = 0;
+
+    for (cgraph.graph.nodes[0..n_nodes]) |t| {
+        switch (t.*.op) {
+            .REPEAT => repeat_count += 1,
+            .SET_ROWS => set_rows_count += 1,
+            .DIAG_MASK_INF => diag_mask_count += 1,
+            .SOFT_MAX => soft_max_count += 1,
+            .MUL_MAT => mul_mat_count += 1,
+            .RMS_NORM => rms_norm_count += 1,
+            .ADD => add_count += 1,
+            .UNARY => if (t.*.op_params[0] == @intFromEnum(ggml.ggml_unary_op.SILU)) {
+                silu_count += 1;
+            },
+            .MUL => mul_count += 1,
+            else => {},
+        }
+    }
+
+    try std.testing.expectEqual(@as(usize, 0), repeat_count);
+    try std.testing.expectEqual(@as(usize, 2), set_rows_count);
+    try std.testing.expectEqual(@as(usize, 1), diag_mask_count);
+    try std.testing.expectEqual(@as(usize, 1), soft_max_count);
+    try std.testing.expect(mul_mat_count >= 7);
+    try std.testing.expect(rms_norm_count >= 2);
+    try std.testing.expect(add_count >= 2);
+    try std.testing.expect(silu_count >= 1);
+    try std.testing.expect(mul_count >= 3);
+
+    try std.testing.expect(tensorHasAncestorOpForTest(logits, .SET_ROWS, 32));
+    try std.testing.expect(tensorHasAncestorOpForTest(logits, .DIAG_MASK_INF, 32));
+    try std.testing.expect(tensorHasAncestorOpForTest(logits, .SOFT_MAX, 32));
+    try std.testing.expect(tensorHasAncestorOpForTest(logits, .UNARY, 32));
 }

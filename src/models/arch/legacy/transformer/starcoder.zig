@@ -200,7 +200,7 @@ pub const llm_build_starcoder = struct {
 };
 
 test "starcoder builder: builds tiny graph" {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 

@@ -13,26 +13,24 @@ pub const std_options: std.Options = .{ .logFn = log };
 
 var log_err_count: usize = 0;
 
-pub fn main() void {
+pub fn main(init: std.process.Init) void {
     if (builtin.cpu.arch.isSpirV()) return;
     if (builtin.fuzz) @panic("fuzz tests require the default server test runner");
 
     // Accept (and ignore) `--seed=` if passed.
-    const args = std.process.argsAlloc(std.heap.page_allocator) catch @panic("unable to parse args");
-    defer std.process.argsFree(std.heap.page_allocator, args);
+    var args = std.process.Args.Iterator.initAllocator(init.minimal.args, std.heap.page_allocator) catch @panic("unable to parse args");
+    defer args.deinit();
 
     var test_filter: ?[]const u8 = null;
 
-    var arg_idx: usize = 1;
-    while (arg_idx < args.len) : (arg_idx += 1) {
-        const arg = args[arg_idx];
+    _ = args.next();
+    while (args.next()) |arg| {
         if (std.mem.startsWith(u8, arg, "--seed=")) {
             testing.random_seed = std.fmt.parseUnsigned(u32, arg["--seed=".len..], 0) catch
                 @panic("unable to parse --seed");
         } else if (std.mem.eql(u8, arg, "--test-filter")) {
-            arg_idx += 1;
-            if (arg_idx < args.len) {
-                test_filter = args[arg_idx];
+            if (args.next()) |filter| {
+                test_filter = filter;
             }
         }
     }
@@ -44,7 +42,7 @@ pub fn main() void {
     var fuzz_count: usize = 0;
     var leaks: usize = 0;
 
-    const have_tty = std.fs.File.stderr().isTty();
+    const have_tty = std.Io.File.stderr().isTty(init.io) catch false;
 
     for (test_fns, 0..) |test_fn, i| {
         const test_name: []const u8 = test_fn.name;
@@ -53,7 +51,7 @@ pub fn main() void {
         }
 
         testing.allocator_instance = .{};
-        testing.io_instance = .init(testing.allocator);
+        testing.io_instance = .init(testing.allocator, .{});
         defer {
             testing.io_instance.deinit();
             if (testing.allocator_instance.deinit() == .leak) leaks += 1;

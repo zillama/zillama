@@ -304,7 +304,7 @@ pub const llm_build_gemma3_iswa = struct {
 };
 
 fn test_build_gemma3_variant(comptime iswa: bool) !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 

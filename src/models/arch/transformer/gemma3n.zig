@@ -652,7 +652,7 @@ pub const llm_build_gemma3n_iswa = struct {
 };
 
 test "gemma3n iswa builder: builds tiny graph" {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 

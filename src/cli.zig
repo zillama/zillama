@@ -14,12 +14,15 @@ const model_loader_gguf = @import("model_loader_gguf.zig");
 const tokenizer_mod = @import("tokenizer.zig");
 const kv_cache_mod = @import("kv_cache.zig");
 const recurrent_cache_mod = @import("recurrent_cache.zig");
+const env_compat = @import("env_compat.zig");
+const io_compat = @import("io_compat.zig");
+const Timer = @import("time_compat.zig").Timer;
 
 // Ported/inspired from vendor/llama.cpp/examples/main/main.cpp: a minimal
 // interactive CLI loop that loads a GGUF model and generates tokens.
 
 fn envBoolValue(name: []const u8, default: bool) bool {
-    const val = std.posix.getenv(name) orelse return default;
+    const val = env_compat.getenv(name) orelse return default;
     const trimmed = std.mem.trim(u8, val, " \t\n\r");
     if (trimmed.len == 0) return default;
 
@@ -43,6 +46,10 @@ fn envBoolValue(name: []const u8, default: bool) bool {
     return true;
 }
 
+fn debugLogitsRegularEnabled() bool {
+    return env_compat.getenv("ZILLAMA_DEBUG_LOGITS_REGULAR") != null;
+}
+
 pub const Error = error{
     MissingPrompt,
     UnsupportedArch,
@@ -53,7 +60,7 @@ pub const Error = error{
     MapFailed,
     InvalidMetadata,
     TokenIndexOverflow,
-} || std.mem.Allocator.Error || std.fs.File.OpenError || model_loader_gguf.Error || tokenizer_mod.Error || ggml.Error;
+} || std.mem.Allocator.Error || std.Io.File.OpenError || model_loader_gguf.Error || tokenizer_mod.Error || ggml.Error;
 
 pub const CliOptions = struct {
     prompt: ?[]const u8 = null,
@@ -123,13 +130,13 @@ fn printVerboseSummary(total_ns: u64, load_ns: u64, s: RunOnceSummary) void {
 }
 
 fn writeF32Bin(path: []const u8, data: []const f32) !void {
-    var cwd = std.fs.cwd();
-    cwd.makePath("data") catch {};
+    const io = io_compat.get();
+    std.Io.Dir.cwd().createDirPath(io, "data") catch {};
 
-    var file = try cwd.createFile(path, .{ .truncate = true });
-    defer file.close();
+    var file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
+    defer file.close(io);
 
-    try file.writeAll(std.mem.sliceAsBytes(data));
+    try file.writeStreamingAll(io, std.mem.sliceAsBytes(data));
 }
 
 fn readColumnF16OrF32AsF32(
@@ -142,20 +149,22 @@ fn readColumnF16OrF32AsF32(
     const buf = buf_ctx.getTensorBuffer(tensor) orelse return Error.BufferNotFound;
     const start: u64 = buf_ctx.getTensorOffset(tensor) + @as(u64, @intCast(tensor.view_offs)) + @as(u64, @intCast(tensor.strides[1])) * @as(u64, @intCast(col));
 
-    std.debug.print("DEBUG_TENSOR: buffer={x} dims=[{},{},{},{}] strides=[{},{},{},{}] col={} rows={} start_offset={}\n", .{
-        @intFromEnum(buf.buffer),
-        tensor.dims[0],
-        tensor.dims[1],
-        tensor.dims[2],
-        tensor.dims[3],
-        tensor.strides[0],
-        tensor.strides[1],
-        tensor.strides[2],
-        tensor.strides[3],
-        col,
-        rows,
-        start,
-    });
+    if (debugLogitsRegularEnabled()) {
+        std.debug.print("DEBUG_TENSOR: buffer={x} dims=[{},{},{},{}] strides=[{},{},{},{}] col={} rows={} start_offset={}\n", .{
+            @intFromEnum(buf.buffer),
+            tensor.dims[0],
+            tensor.dims[1],
+            tensor.dims[2],
+            tensor.dims[3],
+            tensor.strides[0],
+            tensor.strides[1],
+            tensor.strides[2],
+            tensor.strides[3],
+            col,
+            rows,
+            start,
+        });
+    }
 
     const out = try allocator.alloc(f32, rows);
 
@@ -169,7 +178,7 @@ fn readColumnF16OrF32AsF32(
             );
 
             // DEBUG: Show first few logits for comparison
-            if (std.posix.getenv("ZILLAMA_CHECK_LOGITS_OUTPUT") != null) {
+            if (env_compat.getenv("ZILLAMA_CHECK_LOGITS_OUTPUT") != null) {
                 std.debug.print("LOGITS_READ: col={} first 10: ", .{col});
                 for (0..@min(10, out.len)) |i| {
                     std.debug.print("{d:.4} ", .{out[i]});
@@ -353,14 +362,14 @@ fn freeGraphBuffers(allocator: std.mem.Allocator, buf_ctx: *buffer_context.Buffe
 
 pub fn run(allocator: std.mem.Allocator, model_path: []const u8, opts: CliOptions) !void {
     // `ollama run --verbose`-style summary (non-interactive).
-    var total_timer = if (opts.verbose and !opts.interactive) (std.time.Timer.start() catch null) else null;
-    var load_timer = if (opts.verbose and !opts.interactive) (std.time.Timer.start() catch null) else null;
+    var total_timer = if (opts.verbose and !opts.interactive) (Timer.start() catch null) else null;
+    var load_timer = if (opts.verbose and !opts.interactive) (Timer.start() catch null) else null;
 
     var loaded = try model_loader_gguf.load(allocator, model_path);
     defer loaded.deinit();
 
     // DEBUG: Trace embedding tensor data
-    if (std.posix.getenv("ZILLAMA_TRACE_EMBD") != null) {
+    if (env_compat.getenv("ZILLAMA_TRACE_EMBD") != null) {
         if (loaded.model.tok_embd) |embd| {
             std.debug.print("[EMBD] type={s} dims=[{},{},{},{}] nbytes={}\n", .{
                 @tagName(embd.type_),
@@ -460,7 +469,7 @@ pub fn run(allocator: std.mem.Allocator, model_path: []const u8, opts: CliOption
     }
 
     // Interactive loop: one model session + KV cache.
-    var lr = LineReader.init(std.fs.File.stdin());
+    var lr = LineReader.init(std.Io.File.stdin());
     while (true) {
         std.debug.print("\n> ", .{});
         const line_owned = try lr.readLineAlloc(allocator);
@@ -516,22 +525,22 @@ fn applyCliOverridesToCparams(cparams: *llama.llama_cparams, opts: CliOptions) v
 }
 
 const LineReader = struct {
-    file: std.fs.File,
+    file: std.Io.File,
     buf: [4096]u8 = undefined,
     start: usize = 0,
     end: usize = 0,
 
-    fn init(file: std.fs.File) LineReader {
+    fn init(file: std.Io.File) LineReader {
         return .{ .file = file };
     }
 
     fn readLineAlloc(self: *LineReader, allocator: std.mem.Allocator) !?[]u8 {
-        var out = std.ArrayList(u8){};
+        var out = std.ArrayList(u8).empty;
         errdefer out.deinit(allocator);
 
         while (true) {
             if (self.start >= self.end) {
-                const n = try self.file.read(&self.buf);
+                const n = try self.file.readStreaming(io_compat.get(), &.{self.buf[0..]});
                 if (n == 0) {
                     if (out.items.len == 0) return null;
                     break;
@@ -566,7 +575,7 @@ fn runOnce(
     cparams: *llama.llama_cparams,
     opts: CliOptions,
 ) !RunOnceSummary {
-    const stdout = std.fs.File.stdout();
+    const stdout = std.Io.File.stdout();
     var summary: RunOnceSummary = .{};
 
     var prompt_text_owned: ?[]u8 = null;
@@ -620,7 +629,7 @@ fn runOnce(
     }
 
     // Encode prompt.
-    var prompt_tokens_raw = try tok.encode(allocator, prompt_text);
+    const prompt_tokens_raw = try tok.encode(allocator, prompt_text);
     defer allocator.free(prompt_tokens_raw);
 
     if (opts.dump_tokens) {
@@ -650,13 +659,13 @@ fn runOnce(
     }
 
     // Emit user prompt as-is (not the wrapped ChatML).
-    try stdout.writeAll(prompt);
+    try stdout.writeStreamingAll(io_compat.get(), prompt);
 
     var prng = std.Random.DefaultPrng.init(opts.seed);
     const rng = prng.random();
 
     // Create a single-token graph and run incremental prefill + decode with KV cache.
-    var init_timer = if (opts.verbose) (std.time.Timer.start() catch null) else null;
+    var init_timer = if (opts.verbose) (Timer.start() catch null) else null;
     var runner = try ModelRunner.init(allocator, loaded, hparams, cparams);
     runner.bindInputPointers(); // Must be called after init() since struct was moved
     defer runner.deinit(allocator);
@@ -671,15 +680,17 @@ fn runOnce(
     // Some Vulkan pipelines may not support multi-token prefill for all quant types
     // on all devices; if a chunked prefill fails, fall back by halving the chunk size
     // until 1 (token-by-token).
-    var prefill_timer = if (opts.verbose) (std.time.Timer.start() catch null) else null;
+    var prefill_timer = if (opts.verbose) (Timer.start() catch null) else null;
     const max_chunk: usize = @max(@as(usize, 1), opts.prefill_max_tokens);
-    std.debug.print("DEBUG_PREFILL: max_chunk={} prompt_tokens.len={}\n", .{ max_chunk, prompt_tokens.len });
+    if (debugLogitsRegularEnabled()) {
+        std.debug.print("DEBUG_PREFILL: max_chunk={} prompt_tokens.len={}\n", .{ max_chunk, prompt_tokens.len });
+    }
     var prefill_warned: bool = false;
     var i_tok: usize = 0;
     while (i_tok < prompt_tokens.len) {
         const remaining = prompt_tokens.len - i_tok;
         var chunk_len: usize = @min(max_chunk, remaining);
-        const log_times = std.posix.getenv("ZILLAMA_VK_LOG_LOAD_TIMES") != null;
+        const log_times = env_compat.getenv("ZILLAMA_VK_LOG_LOAD_TIMES") != null;
         if (log_times and i_tok == 0 and chunk_len > 1) {
             std.log.info("vk load: prefill chunk start pos={} n_tokens={}", .{ pos, chunk_len });
         }
@@ -692,9 +703,6 @@ fn runOnce(
             }
 
             const logits = runner.evalBatch(allocator, prompt_tokens[i_tok .. i_tok + chunk_len], pos) catch |err| {
-                // If KV cache is corrupted, stop retrying (can't recover)
-                if (err == error.CorruptedKvCache) return err;
-
                 if (!prefill_warned) {
                     prefill_warned = true;
                     std.log.warn(
@@ -702,6 +710,9 @@ fn runOnce(
                         .{ chunk_len, err },
                     );
                 }
+
+                try runner.resetAndReplayTokens(allocator, prompt_tokens[0..i_tok]);
+                pos = std.math.cast(i32, i_tok) orelse return Error.TokenIndexOverflow;
                 chunk_len = @max(@as(usize, 1), chunk_len / 2);
                 continue;
             };
@@ -727,14 +738,14 @@ fn runOnce(
 
     // If prompt is empty, we currently have no logits to sample from.
     if (last_logits.len == 0) {
-        try stdout.writeAll("\n");
+        try stdout.writeStreamingAll(io_compat.get(), "\n");
         return summary;
     }
 
     var step: u32 = 0;
-    var eval_timer = if (opts.verbose) (std.time.Timer.start() catch null) else null;
+    var eval_timer = if (opts.verbose) (Timer.start() catch null) else null;
     while (step < opts.n_predict) : (step += 1) {
-        if (std.posix.getenv("ZILLAMA_DUMP_TOP_TOKENS") != null and step == 0) {
+        if (env_compat.getenv("ZILLAMA_DUMP_TOP_TOKENS") != null and step == 0) {
             dumpTopTokens(allocator, tok, last_logits, 10) catch {};
         }
 
@@ -748,7 +759,7 @@ fn runOnce(
 
         const chunk = try tok.decode(allocator, &[_]tokenizer_mod.TokenId{next});
         defer allocator.free(chunk);
-        try stdout.writeAll(chunk);
+        try stdout.writeStreamingAll(io_compat.get(), chunk);
         summary.eval_tokens +|= 1;
 
         if (!tok.hasStopTokens() and opts.interactive) {
@@ -762,7 +773,7 @@ fn runOnce(
     }
     if (eval_timer) |*t| summary.eval_ns = t.read();
 
-    try stdout.writeAll("\n");
+    try stdout.writeStreamingAll(io_compat.get(), "\n");
     return summary;
 }
 
@@ -774,6 +785,7 @@ const InteractiveSession = struct {
     runner: ModelRunner,
     pos: i32,
     last_logits: ?[]f32,
+    history_tokens: std.ArrayList(tokenizer_mod.TokenId),
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -790,11 +802,13 @@ const InteractiveSession = struct {
             .runner = runner,
             .pos = 0,
             .last_logits = null,
+            .history_tokens = .empty,
         };
     }
 
     pub fn deinit(self: *InteractiveSession, allocator: std.mem.Allocator) void {
         if (self.last_logits) |buf| allocator.free(buf);
+        self.history_tokens.deinit(allocator);
         self.runner.deinit(allocator);
         self.* = undefined;
     }
@@ -804,10 +818,19 @@ const InteractiveSession = struct {
             allocator.free(buf);
             self.last_logits = null;
         }
-        self.runner.deinit(allocator);
-        self.runner = try ModelRunner.init(allocator, self.loaded, self.hparams, self.cparams);
-        self.runner.bindInputPointers(); // Must be called after init() since struct was moved
+        self.history_tokens.clearRetainingCapacity();
+        try self.runner.reset(allocator);
         self.pos = 0;
+    }
+
+    fn rebuildFromHistory(self: *InteractiveSession, allocator: std.mem.Allocator) !void {
+        if (self.last_logits) |buf| {
+            allocator.free(buf);
+            self.last_logits = null;
+        }
+
+        try self.runner.resetAndReplayTokens(allocator, self.history_tokens.items);
+        self.pos = std.math.cast(i32, self.history_tokens.items.len) orelse return Error.TokenIndexOverflow;
     }
 
     pub fn feedText(
@@ -834,6 +857,7 @@ const InteractiveSession = struct {
                     }
                     const logits = try self.runner.evalToken(allocator, bos, self.pos);
                     self.last_logits = logits;
+                    try self.history_tokens.append(allocator, bos);
                     self.pos += 1;
                 }
             }
@@ -858,11 +882,14 @@ const InteractiveSession = struct {
                             .{ chunk_len, err },
                         );
                     }
+
+                    try self.rebuildFromHistory(allocator);
                     chunk_len = @max(@as(usize, 1), chunk_len / 2);
                     continue;
                 };
 
                 self.last_logits = logits;
+                try self.history_tokens.appendSlice(allocator, toks[i_tok .. i_tok + chunk_len]);
                 self.pos += @intCast(chunk_len);
                 i_tok += chunk_len;
                 break;
@@ -875,6 +902,7 @@ const InteractiveSession = struct {
                 }
                 const logits = try self.runner.evalToken(allocator, toks[i_tok], self.pos);
                 self.last_logits = logits;
+                try self.history_tokens.append(allocator, toks[i_tok]);
                 self.pos += 1;
                 i_tok += 1;
             }
@@ -888,13 +916,13 @@ const InteractiveSession = struct {
         opts: CliOptions,
         rng: std.Random,
     ) !void {
-        const stdout = std.fs.File.stdout();
+        const stdout = std.Io.File.stdout();
         var cur_logits = self.last_logits orelse return;
         self.last_logits = null;
 
         var step: u32 = 0;
         while (step < opts.n_predict) : (step += 1) {
-            if (std.posix.getenv("ZILLAMA_DUMP_TOP_TOKENS") != null and step == 0) {
+            if (env_compat.getenv("ZILLAMA_DUMP_TOP_TOKENS") != null and step == 0) {
                 dumpTopTokens(allocator, tok, cur_logits, 10) catch {};
             }
 
@@ -907,7 +935,7 @@ const InteractiveSession = struct {
 
             const chunk = try tok.decode(allocator, &[_]tokenizer_mod.TokenId{next});
             defer allocator.free(chunk);
-            try stdout.writeAll(chunk);
+            try stdout.writeStreamingAll(io_compat.get(), chunk);
 
             if (!tok.hasStopTokens() and opts.interactive) {
                 if (std.mem.indexOfScalar(u8, chunk, '\n') != null) break;
@@ -915,12 +943,13 @@ const InteractiveSession = struct {
 
             allocator.free(cur_logits);
             cur_logits = try self.runner.evalToken(allocator, next, self.pos);
+            try self.history_tokens.append(allocator, next);
             self.pos += 1;
         }
 
         self.last_logits = cur_logits;
 
-        try stdout.writeAll("\n");
+        try stdout.writeStreamingAll(io_compat.get(), "\n");
     }
 };
 
@@ -1441,6 +1470,39 @@ const ModelRunner = struct {
         self.* = undefined;
     }
 
+    pub fn reset(self: *ModelRunner, allocator: std.mem.Allocator) !void {
+        const loaded = self.loaded;
+        const hparams = self.hparams;
+        const cparams = self.cparams;
+
+        self.deinit(allocator);
+        self.* = try ModelRunner.init(allocator, loaded, hparams, cparams);
+        self.bindInputPointers();
+    }
+
+    pub fn resetAndReplayTokens(
+        self: *ModelRunner,
+        allocator: std.mem.Allocator,
+        tokens: []const tokenizer_mod.TokenId,
+    ) !void {
+        try self.reset(allocator);
+        if (tokens.len == 0) return;
+
+        var replay_pos: i32 = 0;
+        var replay_logits: []f32 = &[_]f32{};
+        defer if (replay_logits.len != 0) allocator.free(replay_logits);
+
+        for (tokens) |token| {
+            if (replay_logits.len != 0) {
+                allocator.free(replay_logits);
+                replay_logits = &[_]f32{};
+            }
+
+            replay_logits = try self.evalToken(allocator, token, replay_pos);
+            replay_pos += 1;
+        }
+    }
+
     fn patchRuntimeOpParams(cgraph: *ggml.ggml_cgraph, n_past: i32, n_ctx: i32) void {
         const n_nodes: usize = @intCast(cgraph.graph.n_nodes);
         for (cgraph.graph.nodes[0..n_nodes]) |t| {
@@ -1550,8 +1612,8 @@ const ModelRunner = struct {
         }
 
         // Allocate buffers for any new tensors referenced by this graph variant.
-        const log_times = std.posix.getenv("ZILLAMA_VK_LOG_LOAD_TIMES") != null;
-        var timer = if (log_times) (std.time.Timer.start() catch null) else null;
+        const log_times = env_compat.getenv("ZILLAMA_VK_LOG_LOAD_TIMES") != null;
+        var timer = if (log_times) (Timer.start() catch null) else null;
         try allocateGraphBuffers(allocator, self.buf_ctx, &cgraph);
         if (timer) |*t| {
             const ns = t.read();
@@ -1577,7 +1639,7 @@ const ModelRunner = struct {
         self.pos_i32 = pos;
 
         // Debug trace for token upload
-        if (std.posix.getenv("ZILLAMA_TRACE_TOKEN") != null) {
+        if (env_compat.getenv("ZILLAMA_TRACE_TOKEN") != null) {
             std.debug.print("[TOKEN] evalToken: token={} pos={} token_i32={}\n", .{ token, pos, self.token_i32 });
         }
 
@@ -1594,19 +1656,19 @@ const ModelRunner = struct {
 
         // Upload updated inputs (token + pos) each step.
         if (self.res.t_tokens) |t| {
-            if (std.posix.getenv("ZILLAMA_TRACE_UPLOADS") != null) {
+            if (env_compat.getenv("ZILLAMA_TRACE_UPLOADS") != null) {
                 std.debug.print("[UPLOAD] t_tokens: dims=[{}, {}, {}, {}] type={}\n", .{ t.dims[0], t.dims[1], t.dims[2], t.dims[3], t.type_ });
             }
             _ = try self.buf_ctx.allocateAndUpload(t);
         }
         if (self.res.t_pos) |t| {
-            if (std.posix.getenv("ZILLAMA_TRACE_UPLOADS") != null) {
+            if (env_compat.getenv("ZILLAMA_TRACE_UPLOADS") != null) {
                 std.debug.print("[UPLOAD] t_pos: dims=[{}, {}, {}, {}] type={}\n", .{ t.dims[0], t.dims[1], t.dims[2], t.dims[3], t.type_ });
             }
             _ = try self.buf_ctx.allocateAndUpload(t);
         }
         if (self.res.t_rs_copy) |t| {
-            if (std.posix.getenv("ZILLAMA_TRACE_UPLOADS") != null) {
+            if (env_compat.getenv("ZILLAMA_TRACE_UPLOADS") != null) {
                 std.debug.print("[UPLOAD] t_rs_copy: dims=[{}, {}, {}, {}] type={}\n", .{ t.dims[0], t.dims[1], t.dims[2], t.dims[3], t.type_ });
             }
             _ = try self.buf_ctx.allocateAndUpload(t);
@@ -1617,8 +1679,8 @@ const ModelRunner = struct {
         const saved_n_head_kv = self.kv_cache.n_head_kv;
         const saved_n_layer = self.kv_cache.n_layer;
 
-        const log_times = std.posix.getenv("ZILLAMA_VK_LOG_LOAD_TIMES") != null;
-        var timer = if (log_times and !self.logged_first_decode_compute) (std.time.Timer.start() catch null) else null;
+        const log_times = env_compat.getenv("ZILLAMA_VK_LOG_LOAD_TIMES") != null;
+        var timer = if (log_times and !self.logged_first_decode_compute) (Timer.start() catch null) else null;
 
         backend_mod.backendGraphCompute(self.vk_backend, @ptrCast(&self.cgraph)) catch |err| {
             // Restore KV cache dimensions after failed execution
@@ -1629,7 +1691,7 @@ const ModelRunner = struct {
         };
 
         // DEBUG: Verify graph compute succeeded and check GPU buffer contents
-        if (std.posix.getenv("ZILLAMA_DEBUG_GPU_COMPUTE") != null) {
+        if (env_compat.getenv("ZILLAMA_DEBUG_GPU_COMPUTE") != null) {
             std.debug.print("[GPU_COMPUTE] backendGraphCompute succeeded for pos={}\n", .{pos});
 
             // Check if logits tensor buffer has non-zero data
@@ -1688,7 +1750,7 @@ const ModelRunner = struct {
         }
 
         // DEBUG: Trace multiple node outputs to find where garbage starts
-        if (std.posix.getenv("ZILLAMA_TRACE_NODES") != null) {
+        if (env_compat.getenv("ZILLAMA_TRACE_NODES") != null) {
             const max_trace: usize = 50; // Extended to see first layer attention
             const n_to_trace = @min(@as(usize, @intCast(self.cgraph.graph.n_nodes)), max_trace);
             std.debug.print("[NODES] Tracing first {} of {} nodes:\n", .{ n_to_trace, self.cgraph.graph.n_nodes });
@@ -1780,7 +1842,7 @@ const ModelRunner = struct {
         if (n_tok == 0) return Error.LogitsUnavailable;
 
         const col: usize = n_tok - 1;
-        var read_timer = if (log_times and !self.logged_first_decode_readback) (std.time.Timer.start() catch null) else null;
+        var read_timer = if (log_times and !self.logged_first_decode_readback) (Timer.start() catch null) else null;
         const logits = try readLogitsColumnF32(allocator, logits_t, self.buf_ctx, vocab, col);
         if (read_timer) |*t| {
             const ns = t.read();
@@ -1790,7 +1852,7 @@ const ModelRunner = struct {
         }
 
         // Debug: trace logits tensor info
-        if (std.posix.getenv("ZILLAMA_TRACE_LOGITS_DETAIL") != null) {
+        if (env_compat.getenv("ZILLAMA_TRACE_LOGITS_DETAIL") != null) {
             std.debug.print("[LOGITS_DETAIL] type={any} dims=[{d},{d},{d},{d}] strides=[{d},{d},{d},{d}] vocab={d} n_tok={d} col={d}\n", .{
                 logits_t.type_,
                 logits_t.dims[0],
@@ -1815,13 +1877,13 @@ const ModelRunner = struct {
             }
         }
 
-        if (std.posix.getenv("ZILLAMA_TRACE_LOGITS_TOPK") != null) {
+        if (env_compat.getenv("ZILLAMA_TRACE_LOGITS_TOPK") != null) {
             traceLogitsTopK(logits, 10);
         }
 
         // Optional: dump logits/embeddings to disk for CPU-vs-Vulkan comparisons.
         // Intended to diff against llama.cpp `llama-logits` outputs.
-        if (std.posix.getenv("ZILLAMA_DUMP_VK_LOGITS") != null) {
+        if (env_compat.getenv("ZILLAMA_DUMP_VK_LOGITS") != null) {
             const out_path = std.fmt.allocPrint(allocator, "data/zillama-vk-logits-pos{d}-tok{d}.bin", .{ pos, token }) catch null;
             if (out_path) |p| {
                 defer allocator.free(p);
@@ -1829,7 +1891,7 @@ const ModelRunner = struct {
             }
         }
 
-        if (std.posix.getenv("ZILLAMA_DUMP_VK_EMBD") != null) {
+        if (env_compat.getenv("ZILLAMA_DUMP_VK_EMBD") != null) {
             if (self.res.t_embd) |embd_t| {
                 const n_embd: usize = @intCast(embd_t.dims[0]);
                 const embd = readColumnF16OrF32AsF32(allocator, embd_t, self.buf_ctx, n_embd, 0) catch null;
@@ -1871,7 +1933,7 @@ const ModelRunner = struct {
         }
 
         // DEBUG: Verify pos_buf contents
-        if (std.posix.getenv("ZILLAMA_TRACE_POS_BUF") != null and tokens.len <= 10) {
+        if (env_compat.getenv("ZILLAMA_TRACE_POS_BUF") != null and tokens.len <= 10) {
             std.debug.print("[POS_BUF] start_pos={} n_tokens={} pos_buf=[", .{ start_pos, tokens.len });
             for (variant.pos_buf[0..tokens.len], 0..) |p, i| {
                 if (i > 0) std.debug.print(", ", .{});
@@ -1888,7 +1950,7 @@ const ModelRunner = struct {
         }
         if (variant.res.t_pos) |t| {
             // DEBUG: Verify position data before upload
-            if (std.posix.getenv("ZILLAMA_TRACE_POS_UPLOAD") != null and tokens.len <= 10) {
+            if (env_compat.getenv("ZILLAMA_TRACE_POS_UPLOAD") != null and tokens.len <= 10) {
                 const pos_data: [*]const i32 = @ptrCast(@alignCast(t.data));
                 std.debug.print("[POS_UPLOAD] Uploading position tensor: dims=[{},{},{},{}] data=[", .{
                     t.dims[0], t.dims[1], t.dims[2], t.dims[3],
@@ -1910,8 +1972,8 @@ const ModelRunner = struct {
         const saved_n_head_kv = self.kv_cache.n_head_kv;
         const saved_n_layer = self.kv_cache.n_layer;
 
-        const log_times = std.posix.getenv("ZILLAMA_VK_LOG_LOAD_TIMES") != null;
-        var timer = if (log_times and start_pos == 0) (std.time.Timer.start() catch null) else null;
+        const log_times = env_compat.getenv("ZILLAMA_VK_LOG_LOAD_TIMES") != null;
+        var timer = if (log_times and start_pos == 0) (Timer.start() catch null) else null;
 
         backend_mod.backendGraphCompute(self.vk_backend, @ptrCast(&variant.cgraph)) catch |err| {
             // Restore KV cache dimensions after failed execution
@@ -1922,7 +1984,7 @@ const ModelRunner = struct {
         };
 
         // DEBUG: Verify prefill graph compute succeeded and check GPU buffer contents
-        if (std.posix.getenv("ZILLAMA_DEBUG_GPU_COMPUTE") != null) {
+        if (env_compat.getenv("ZILLAMA_DEBUG_GPU_COMPUTE") != null) {
             std.debug.print("[GPU_COMPUTE_PREFILL] backendGraphCompute succeeded for start_pos={} n_tokens={}\n", .{ start_pos, tokens.len });
 
             // Check if logits tensor buffer has non-zero data
@@ -2002,30 +2064,30 @@ const ModelRunner = struct {
         if (n_tok == 0) return Error.LogitsUnavailable;
 
         // DEBUG: Print logits tensor layout for prefill
-        std.debug.print("DEBUG_PREFILL_LOGITS: dims=[{},{},{},{}] strides=[{},{},{},{}]\n", .{
-            logits_t.dims[0],
-            logits_t.dims[1],
-            logits_t.dims[2],
-            logits_t.dims[3],
-            logits_t.strides[0],
-            logits_t.strides[1],
-            logits_t.strides[2],
-            logits_t.strides[3],
-        });
+        if (debugLogitsRegularEnabled()) {
+            std.debug.print("DEBUG_PREFILL_LOGITS: dims=[{},{},{},{}] strides=[{},{},{},{}]\n", .{
+                logits_t.dims[0],
+                logits_t.dims[1],
+                logits_t.dims[2],
+                logits_t.dims[3],
+                logits_t.strides[0],
+                logits_t.strides[1],
+                logits_t.strides[2],
+                logits_t.strides[3],
+            });
+        }
 
         const last_col: usize = @min(tokens.len - 1, n_tok - 1);
 
         // DEBUG: Check all columns to see if correct values are in wrong column
-        if (std.posix.getenv("ZILLAMA_DEBUG_ALL_COLUMNS") != null) {
+        if (env_compat.getenv("ZILLAMA_DEBUG_ALL_COLUMNS") != null) {
             std.debug.print("DEBUG_ALL_COLUMNS: Checking all {} columns for token 151667:\n", .{n_tok});
 
             // Also check input hidden states to see if columns 1 and 3 have same input
-            if (std.posix.getenv("ZILLAMA_DEBUG_INPUT_COLUMNS") != null) {
+            if (env_compat.getenv("ZILLAMA_DEBUG_INPUT_COLUMNS") != null) {
                 if (self.res.t_embd) |embd_t| {
                     const n_embd: usize = @intCast(embd_t.dims[0]);
-                    std.debug.print("DEBUG_INPUT: Checking input hidden states (embd) dims=[{},{},{},{}]:\n", .{
-                        embd_t.dims[0], embd_t.dims[1], embd_t.dims[2], embd_t.dims[3]
-                    });
+                    std.debug.print("DEBUG_INPUT: Checking input hidden states (embd) dims=[{},{},{},{}]:\n", .{ embd_t.dims[0], embd_t.dims[1], embd_t.dims[2], embd_t.dims[3] });
                     const embd_cols: usize = @intCast(embd_t.dims[1]);
                     for (0..@min(n_tok, embd_cols)) |col| {
                         const col_embd = try readColumnF16OrF32AsF32(allocator, embd_t, self.buf_ctx, n_embd, col);
@@ -2056,13 +2118,11 @@ const ModelRunner = struct {
                     }
                 }
 
-                std.debug.print("  Output col {}: max_tok={} max_val={d:.4} | tok_151667={d:.4} tok_109332={d:.4}\n", .{
-                    col, max_tok, max_val, tok_151667_logit, tok_109332_logit
-                });
+                std.debug.print("  Output col {}: max_tok={} max_val={d:.4} | tok_151667={d:.4} tok_109332={d:.4}\n", .{ col, max_tok, max_val, tok_151667_logit, tok_109332_logit });
             }
         }
 
-        var read_timer = if (log_times and start_pos == 0) (std.time.Timer.start() catch null) else null;
+        var read_timer = if (log_times and start_pos == 0) (Timer.start() catch null) else null;
         const logits = try readLogitsColumnF32(allocator, logits_t, self.buf_ctx, vocab, last_col);
         if (read_timer) |*t| {
             const ns = t.read();
@@ -2072,7 +2132,7 @@ const ModelRunner = struct {
                 .{ tokens.len, vocab, last_col, ms },
             );
         }
-        if (std.posix.getenv("ZILLAMA_TRACE_LOGITS_TOPK") != null) {
+        if (env_compat.getenv("ZILLAMA_TRACE_LOGITS_TOPK") != null) {
             traceLogitsTopK(logits, 10);
         }
 
@@ -2362,7 +2422,7 @@ fn allocOne(
     t: *ggml.ggml_tensor_struct,
 ) !void {
     // Debug trace for weight tensor uploads
-    const trace_alloc = std.posix.getenv("ZILLAMA_TRACE_ALLOC") != null;
+    const trace_alloc = env_compat.getenv("ZILLAMA_TRACE_ALLOC") != null;
     if (trace_alloc) {
         const name_ptr = &t.name;
         const name_slice = std.mem.sliceTo(name_ptr, 0);
@@ -2383,7 +2443,7 @@ fn allocOne(
     if (t.data != null) {
         // Debug: read back to verify upload for first attn_norm.weight.
         // This requires an immediate upload, so keep it on the slow path when enabled.
-        const trace_verify = std.posix.getenv("ZILLAMA_TRACE_VERIFY") != null;
+        const trace_verify = env_compat.getenv("ZILLAMA_TRACE_VERIFY") != null;
         if (trace_verify) {
             const name_ptr = &t.name;
             const name_slice = std.mem.sliceTo(name_ptr, 0);
@@ -2444,7 +2504,7 @@ fn sampleFromLogits(allocator: std.mem.Allocator, logits: []const f32, opts: Cli
         }
 
         // DEBUG: Show top 20 tokens by logit value
-        if (std.posix.getenv("ZILLAMA_DEBUG_TOP_LOGITS") != null) {
+        if (env_compat.getenv("ZILLAMA_DEBUG_TOP_LOGITS") != null) {
             // Create array of (token_id, logit_value) pairs for top tokens
             var top_tokens: [20]struct { id: usize, val: f32 } = undefined;
             for (0..20) |i| {
@@ -2553,4 +2613,744 @@ fn sampleFromLogits(allocator: std.mem.Allocator, logits: []const f32, opts: Cli
         return error.TokenIndexOverflow;
     }
     return @intCast(top[cutoff - 1]);
+}
+
+fn cliTestArgmax(values: []const f32) usize {
+    std.debug.assert(values.len != 0);
+
+    var best_idx: usize = 0;
+    var best_val = values[0];
+    for (values[1..], 1..) |value, idx| {
+        if (value > best_val) {
+            best_val = value;
+            best_idx = idx;
+        }
+    }
+
+    return best_idx;
+}
+
+fn cliTestExpectSliceApproxEq(label: []const u8, actual: []const f32, expected: []const f32, tol: f32) !void {
+    try std.testing.expectEqual(expected.len, actual.len);
+
+    var mismatch_index: ?usize = null;
+    for (actual, expected, 0..) |got, want, idx| {
+        if (@abs(got - want) > tol) {
+            mismatch_index = idx;
+            break;
+        }
+    }
+
+    if (mismatch_index) |idx| {
+        std.debug.print(
+            "{s} mismatch at {}: expected={} actual={} tol={}\n",
+            .{ label, idx, expected[idx], actual[idx], tol },
+        );
+        try std.testing.expectApproxEqAbs(expected[idx], actual[idx], tol);
+    }
+}
+
+fn cliTestExpectArgmaxMatches(label: []const u8, actual: []const f32, expected: []const f32) !void {
+    try std.testing.expectEqual(expected.len, actual.len);
+
+    const expected_idx = cliTestArgmax(expected);
+    const actual_idx = cliTestArgmax(actual);
+    if (expected_idx != actual_idx) {
+        std.debug.print(
+            "{s} argmax mismatch: expected={} ({}) actual={} ({})\n",
+            .{ label, expected_idx, expected[expected_idx], actual_idx, actual[actual_idx] },
+        );
+    }
+
+    try std.testing.expectEqual(expected_idx, actual_idx);
+}
+
+const cliTestDeepSeekR1DefaultModelPath = "/home/bd/.ollama/models/blobs/sha256-e6a7edc1a4d7d9b2de136a221a57336b76316cfe53a252aeba814496c5ae439d";
+
+const CliTestKvKind = enum {
+    k,
+    v,
+};
+
+fn cliTestBufferContextForTensor(
+    buf_ctx: *buffer_context.BufferContext,
+    tensor: *ggml.ggml_tensor_struct,
+) !*buffer_context.BufferContext {
+    if (buf_ctx.getTensorBuffer(tensor) != null) return buf_ctx;
+
+    if (buffer_context.getTensorDeviceIdx(tensor)) |device_idx| {
+        if (buffer_context.getContextForDevice(device_idx)) |owner_ctx| {
+            if (owner_ctx.getTensorBuffer(tensor) != null) return owner_ctx;
+        }
+    }
+
+    return Error.BufferNotFound;
+}
+
+fn cliTestExpectI32SliceEq(label: []const u8, actual: []const i32, expected: []const i32) !void {
+    try std.testing.expectEqual(expected.len, actual.len);
+
+    var mismatch_index: ?usize = null;
+    for (actual, expected, 0..) |got, want, idx| {
+        if (got != want) {
+            mismatch_index = idx;
+            break;
+        }
+    }
+
+    if (mismatch_index) |idx| {
+        std.debug.print(
+            "{s} mismatch at {}: expected={} actual={}\n",
+            .{ label, idx, expected[idx], actual[idx] },
+        );
+        try std.testing.expectEqual(expected[idx], actual[idx]);
+    }
+}
+
+fn cliTestReadTensorI32(
+    allocator: std.mem.Allocator,
+    tensor: *ggml.ggml_tensor_struct,
+    buf_ctx: *buffer_context.BufferContext,
+    count: usize,
+) ![]i32 {
+    const owner_ctx = try cliTestBufferContextForTensor(buf_ctx, tensor);
+    const buf = owner_ctx.getTensorBuffer(tensor) orelse return Error.BufferNotFound;
+    const start: u64 = owner_ctx.getTensorOffset(tensor) + @as(u64, @intCast(tensor.view_offs));
+
+    const out = try allocator.alloc(i32, count);
+    errdefer allocator.free(out);
+
+    try vulkan_backend.buffer.bufferRead(
+        buf,
+        start,
+        @ptrCast(std.mem.sliceAsBytes(out).ptr),
+        @as(u64, @intCast(count * @sizeOf(i32))),
+    );
+
+    return out;
+}
+
+fn cliTestReadKvCachePrefix(
+    allocator: std.mem.Allocator,
+    cache: *const kv_cache_mod.KvCache,
+    buf_ctx: *buffer_context.BufferContext,
+    layer_idx: usize,
+    positions: usize,
+    kind: CliTestKvKind,
+) ![]f32 {
+    std.debug.assert(layer_idx < cache.n_layer);
+
+    const tensor = switch (kind) {
+        .k => cache.k[layer_idx],
+        .v => cache.v[layer_idx],
+    };
+    const rows_per_pos: usize = @intCast(cache.head_dim * cache.n_head_kv);
+
+    std.debug.assert(tensor.dims[1] >= @as(i64, @intCast(positions)));
+
+    const out = try allocator.alloc(f32, rows_per_pos * positions);
+    errdefer allocator.free(out);
+
+    const owner_ctx = try cliTestBufferContextForTensor(buf_ctx, tensor);
+
+    for (0..positions) |pos| {
+        const column = try readColumnF16OrF32AsF32(allocator, tensor, owner_ctx, rows_per_pos, pos);
+        @memcpy(out[pos * rows_per_pos ..][0..rows_per_pos], column);
+        allocator.free(column);
+    }
+
+    return out;
+}
+
+fn cliTestTensorElementCount(tensor: *const ggml.ggml_tensor_struct) usize {
+    return @intCast(tensor.dims[0] * tensor.dims[1] * tensor.dims[2] * tensor.dims[3]);
+}
+
+const SyntheticQwen3NextRuntimeFixture = struct {
+    model_ctx: *ggml.ggml_context,
+    owned_tensor_data: std.ArrayList([]f32),
+    layers: []llama.llama_layer_struct,
+    loaded: model_loader_gguf.LoadedGgufModel,
+    hparams: llama.llama_hparams,
+    cparams: llama.llama_cparams,
+
+    fn attachConstF32(
+        self: *SyntheticQwen3NextRuntimeFixture,
+        allocator: std.mem.Allocator,
+        tensor: *ggml.ggml_tensor_struct,
+        value: f32,
+    ) !void {
+        const count = cliTestTensorElementCount(tensor);
+        const data = try allocator.alloc(f32, count);
+        for (data) |*dst| dst.* = value;
+        tensor.data = @ptrCast(data.ptr);
+        try self.owned_tensor_data.append(allocator, data);
+    }
+
+    fn attachPatternF32(
+        self: *SyntheticQwen3NextRuntimeFixture,
+        allocator: std.mem.Allocator,
+        tensor: *ggml.ggml_tensor_struct,
+        base: f32,
+        step: f32,
+    ) !void {
+        const pattern = [_]f32{ -1.5, -0.75, -0.25, 0.25, 0.75, 1.25, 1.75 };
+
+        const count = cliTestTensorElementCount(tensor);
+        const data = try allocator.alloc(f32, count);
+        for (data, 0..) |*dst, i| {
+            dst.* = base + step * pattern[i % pattern.len];
+        }
+
+        tensor.data = @ptrCast(data.ptr);
+        try self.owned_tensor_data.append(allocator, data);
+    }
+
+    fn init(allocator: std.mem.Allocator) !SyntheticQwen3NextRuntimeFixture {
+        const model_ctx = try ggml.ggml_init(allocator, .{ .mem_size = 32 * 1024 * 1024, .no_alloc = false, .pool_allocator = null });
+        errdefer ggml.ggml_free(model_ctx);
+
+        var fixture = SyntheticQwen3NextRuntimeFixture{
+            .model_ctx = model_ctx,
+            .owned_tensor_data = std.ArrayList([]f32).empty,
+            .layers = &[_]llama.llama_layer_struct{},
+            .loaded = undefined,
+            .hparams = std.mem.zeroes(llama.llama_hparams),
+            .cparams = undefined,
+        };
+        errdefer fixture.deinit(allocator);
+
+        fixture.hparams.n_layer = 1;
+        fixture.hparams.n_embd = 8;
+        fixture.hparams.n_head_arr[0] = 1;
+        fixture.hparams.n_head_kv_arr[0] = 1;
+        fixture.hparams.n_embd_head_k = 4;
+        fixture.hparams.n_embd_head_v = 4;
+        fixture.hparams.n_rot = 4;
+        fixture.hparams.f_norm_rms_eps = 1e-6;
+        fixture.hparams.f_norm_eps = 1e-5;
+        fixture.hparams.recurrent_layer_arr[0] = true;
+        fixture.hparams.ssm_d_conv = 2;
+        fixture.hparams.ssm_d_inner = 4;
+        fixture.hparams.ssm_d_state = 4;
+        fixture.hparams.ssm_n_group = 1;
+        fixture.hparams.ssm_dt_rank = 1;
+
+        fixture.cparams = .{
+            .n_ctx = 8,
+            .n_ctx_seq = 8,
+            .n_batch = 0,
+            .n_ubatch = 0,
+            .n_seq_max = 0,
+            .n_threads = 0,
+            .n_threads_batch = 0,
+            .rope_freq_base = 10000.0,
+            .rope_freq_scale = 1.0,
+            .n_ctx_orig_yarn = 0,
+            .yarn_ext_factor = 0.0,
+            .yarn_attn_factor = 0.0,
+            .yarn_beta_fast = 0.0,
+            .yarn_beta_slow = 0.0,
+            .embeddings = false,
+            .causal_attn = true,
+            .offload_kqv = false,
+            .flash_attn = false,
+            .no_perf = false,
+            .warmup = false,
+            .op_offload = false,
+            .kv_unified = false,
+            .pooling_type = .LLAMA_POOLING_TYPE_NONE,
+            .cb_eval = null,
+            .cb_eval_user_data = undefined,
+        };
+
+        const vocab: i64 = 16;
+        const d_inner: i64 = @intCast(fixture.hparams.ssm_d_inner);
+        const head_k_dim: i64 = @intCast(fixture.hparams.ssm_d_state);
+        const num_k_heads: i64 = @intCast(fixture.hparams.ssm_n_group);
+        const num_v_heads: i64 = @intCast(fixture.hparams.ssm_dt_rank);
+        const head_v_dim: i64 = @divExact(d_inner, num_v_heads);
+        const qkvz_dim: i64 = 2 * head_k_dim + 2 * head_v_dim * @divExact(num_v_heads, num_k_heads);
+        const beta_alpha_dim: i64 = 2 * @divExact(num_v_heads, num_k_heads);
+        const conv_channels: i64 = d_inner + 2 * num_k_heads * head_k_dim;
+        const ff: i64 = 12;
+
+        const tok_embd = ggml.ggml_new_tensor_2d(model_ctx, .F32, @intCast(fixture.hparams.n_embd), vocab);
+        const attn_norm = ggml.ggml_new_tensor_1d(model_ctx, .F32, @intCast(fixture.hparams.n_embd));
+        const attn_post_norm = ggml.ggml_new_tensor_1d(model_ctx, .F32, @intCast(fixture.hparams.n_embd));
+        const ssm_in = ggml.ggml_new_tensor_2d(model_ctx, .F32, @intCast(fixture.hparams.n_embd), qkvz_dim * num_k_heads);
+        const ssm_beta_alpha = ggml.ggml_new_tensor_2d(model_ctx, .F32, @intCast(fixture.hparams.n_embd), beta_alpha_dim * num_k_heads);
+        const ssm_dt = ggml.ggml_new_tensor_1d(model_ctx, .F32, num_v_heads);
+        const ssm_a = ggml.ggml_new_tensor_1d(model_ctx, .F32, num_v_heads);
+        const ssm_conv1d = ggml.ggml_new_tensor_2d(model_ctx, .F32, @intCast(fixture.hparams.ssm_d_conv), conv_channels);
+        const ssm_norm = ggml.ggml_new_tensor_1d(model_ctx, .F32, head_v_dim);
+        const ssm_out = ggml.ggml_new_tensor_2d(model_ctx, .F32, head_v_dim * num_v_heads, @intCast(fixture.hparams.n_embd));
+        const ffn_up = ggml.ggml_new_tensor_2d(model_ctx, .F32, @intCast(fixture.hparams.n_embd), ff);
+        const ffn_gate = ggml.ggml_new_tensor_2d(model_ctx, .F32, @intCast(fixture.hparams.n_embd), ff);
+        const ffn_down = ggml.ggml_new_tensor_2d(model_ctx, .F32, ff, @intCast(fixture.hparams.n_embd));
+        const out_norm = ggml.ggml_new_tensor_1d(model_ctx, .F32, @intCast(fixture.hparams.n_embd));
+        const out = ggml.ggml_new_tensor_2d(model_ctx, .F32, @intCast(fixture.hparams.n_embd), vocab);
+
+        try fixture.attachPatternF32(allocator, tok_embd, 0.02, 0.03);
+        try fixture.attachConstF32(allocator, attn_norm, 1.0);
+        try fixture.attachConstF32(allocator, attn_post_norm, 0.95);
+        try fixture.attachPatternF32(allocator, ssm_in, 0.01, 0.02);
+        try fixture.attachPatternF32(allocator, ssm_beta_alpha, -0.04, 0.025);
+        try fixture.attachConstF32(allocator, ssm_dt, 0.2);
+        try fixture.attachConstF32(allocator, ssm_a, 0.15);
+        try fixture.attachPatternF32(allocator, ssm_conv1d, 0.01, 0.015);
+        try fixture.attachConstF32(allocator, ssm_norm, 1.0);
+        try fixture.attachPatternF32(allocator, ssm_out, -0.03, 0.02);
+        try fixture.attachPatternF32(allocator, ffn_up, 0.015, 0.02);
+        try fixture.attachPatternF32(allocator, ffn_gate, -0.02, 0.015);
+        try fixture.attachPatternF32(allocator, ffn_down, 0.03, 0.012);
+        try fixture.attachConstF32(allocator, out_norm, 1.0);
+        try fixture.attachPatternF32(allocator, out, -0.025, 0.02);
+
+        fixture.layers = try allocator.alloc(llama.llama_layer_struct, 1);
+        fixture.layers[0] = std.mem.zeroes(llama.llama_layer_struct);
+        fixture.layers[0].attn_norm = attn_norm;
+        fixture.layers[0].attn_post_norm = attn_post_norm;
+        fixture.layers[0].ssm_in = ssm_in;
+        fixture.layers[0].ssm_beta_alpha = ssm_beta_alpha;
+        fixture.layers[0].ssm_dt = ssm_dt;
+        fixture.layers[0].ssm_a = ssm_a;
+        fixture.layers[0].ssm_conv1d = ssm_conv1d;
+        fixture.layers[0].ssm_norm = ssm_norm;
+        fixture.layers[0].ssm_out = ssm_out;
+        fixture.layers[0].ffn_up = ffn_up;
+        fixture.layers[0].ffn_gate = ffn_gate;
+        fixture.layers[0].ffn_down = ffn_down;
+
+        var model: llama.llama_model_repr = undefined;
+        model.arch = .LLM_ARCH_QWEN3NEXT;
+        model.type = 0;
+        model.name = null;
+        model.tok_embd = tok_embd;
+        model.type_embd = null;
+        model.pos_embd = null;
+        model.tok_norm = null;
+        model.tok_norm_b = null;
+        model.output_norm = out_norm;
+        model.output_norm_b = null;
+        model.layers = fixture.layers;
+        model.output_b = null;
+        model.output_norm_enc = null;
+        model.output = out;
+
+        fixture.loaded = .{
+            .allocator = allocator,
+            .gguf_ctx = undefined,
+            .tensor_ctx = model_ctx,
+            .model = model,
+            .layers = fixture.layers,
+        };
+
+        return fixture;
+    }
+
+    fn deinit(self: *SyntheticQwen3NextRuntimeFixture, allocator: std.mem.Allocator) void {
+        for (self.owned_tensor_data.items) |buf| allocator.free(buf);
+        self.owned_tensor_data.deinit(allocator);
+        if (self.layers.len != 0) allocator.free(self.layers);
+        ggml.ggml_free(self.model_ctx);
+        self.* = undefined;
+    }
+};
+
+test "cli: qwen3next recurrent runtime matches across prefill and replay" {
+    const allocator = std.testing.allocator;
+
+    var fixture = try SyntheticQwen3NextRuntimeFixture.init(allocator);
+    defer fixture.deinit(allocator);
+
+    vk_instance.instanceInit(allocator) catch return error.SkipZigTest;
+    defer vk_instance.instanceDeinit();
+
+    _ = backend_mod.getRegistry(allocator) catch return error.SkipZigTest;
+    defer backend_mod.deinitRegistry();
+
+    defer buffer_context.deinitGlobalContext(allocator);
+
+    const dev = device_init.getDevice(allocator, 0) catch return error.SkipZigTest;
+    if (buffer_context.getGlobalContext() == null) {
+        buffer_context.initGlobalContext(allocator, dev) catch return error.SkipZigTest;
+    }
+    if (!buffer_context.setActiveDevice(dev.idx)) return error.SkipZigTest;
+
+    if (!backend_mod.deviceSupportsOp(0, .ssm_conv) or !backend_mod.deviceSupportsOp(0, .ssm_scan)) {
+        return error.SkipZigTest;
+    }
+
+    const prompt_tokens = [_]tokenizer_mod.TokenId{ 1, 5 };
+    const decode_token: tokenizer_mod.TokenId = 7;
+
+    var cparams_seq = fixture.cparams;
+    const seq_prompt_logits = blk: {
+        var runner_seq = try ModelRunner.init(allocator, &fixture.loaded, fixture.hparams, &cparams_seq);
+        defer runner_seq.deinit(allocator);
+        runner_seq.bindInputPointers();
+
+        const logits0 = try runner_seq.evalToken(allocator, prompt_tokens[0], 0);
+        allocator.free(logits0);
+
+        const logits1 = try runner_seq.evalToken(allocator, prompt_tokens[1], 1);
+
+        try std.testing.expect(runner_seq.rs_cache != null);
+        try std.testing.expect(runner_seq.rs_copy_buf != null);
+        try std.testing.expectEqual(@as(u32, 1), runner_seq.rs_cache.?.head);
+        try std.testing.expectEqual(@as(i32, 1), runner_seq.rs_copy_buf.?[0]);
+
+        const r_prefix_len: usize = @as(usize, @intCast(fixture.hparams.n_embd_r())) * prompt_tokens.len;
+        const s_prefix_len: usize = @as(usize, @intCast(fixture.hparams.n_embd_s())) * prompt_tokens.len;
+
+        const seq_r_prefix = try readColumnF16OrF32AsF32(allocator, runner_seq.rs_cache.?.get_r_l(0), runner_seq.buf_ctx, r_prefix_len, 0);
+        const seq_s_prefix = try readColumnF16OrF32AsF32(allocator, runner_seq.rs_cache.?.get_s_l(0), runner_seq.buf_ctx, s_prefix_len, 0);
+
+        const decode_logits = try runner_seq.evalToken(allocator, decode_token, 2);
+
+        break :blk .{
+            .prompt_logits = logits1,
+            .decode_logits = decode_logits,
+            .r_prefix = seq_r_prefix,
+            .s_prefix = seq_s_prefix,
+        };
+    };
+    defer allocator.free(seq_prompt_logits.prompt_logits);
+    defer allocator.free(seq_prompt_logits.decode_logits);
+    defer allocator.free(seq_prompt_logits.r_prefix);
+    defer allocator.free(seq_prompt_logits.s_prefix);
+
+    var cparams_batch = fixture.cparams;
+    var runner_batch = try ModelRunner.init(allocator, &fixture.loaded, fixture.hparams, &cparams_batch);
+    defer runner_batch.deinit(allocator);
+    runner_batch.bindInputPointers();
+
+    const prefill_variant = try runner_batch.getOrBuildPrefillVariant(allocator, prompt_tokens.len);
+    try std.testing.expect(prefill_variant.rs_copy_buf != null);
+    try std.testing.expect(prefill_variant.res.t_rs_copy != null);
+
+    const batch_prompt_logits = try runner_batch.evalBatch(allocator, prompt_tokens[0..], 0);
+    defer allocator.free(batch_prompt_logits);
+
+    try cliTestExpectSliceApproxEq("qwen3next recurrent prompt logits", batch_prompt_logits, seq_prompt_logits.prompt_logits, 0.08);
+    try cliTestExpectArgmaxMatches("qwen3next recurrent prompt logits", batch_prompt_logits, seq_prompt_logits.prompt_logits);
+
+    const batch_decode_logits = try runner_batch.evalToken(allocator, decode_token, 2);
+    defer allocator.free(batch_decode_logits);
+
+    try std.testing.expect(runner_batch.rs_cache != null);
+    try std.testing.expect(runner_batch.rs_copy_buf != null);
+    try std.testing.expectEqual(@as(u32, 2), runner_batch.rs_cache.?.head);
+    try std.testing.expectEqual(@as(i32, 2), runner_batch.rs_copy_buf.?[0]);
+
+    try cliTestExpectSliceApproxEq("qwen3next recurrent decode logits after prefill", batch_decode_logits, seq_prompt_logits.decode_logits, 0.08);
+    try cliTestExpectArgmaxMatches("qwen3next recurrent decode logits after prefill", batch_decode_logits, seq_prompt_logits.decode_logits);
+
+    try runner_batch.resetAndReplayTokens(allocator, prompt_tokens[0..]);
+
+    try std.testing.expect(runner_batch.rs_cache != null);
+    try std.testing.expect(runner_batch.rs_copy_buf != null);
+    try std.testing.expectEqual(@as(u32, 1), runner_batch.rs_cache.?.head);
+    try std.testing.expectEqual(@as(i32, 1), runner_batch.rs_copy_buf.?[0]);
+
+    const replay_r_prefix = try readColumnF16OrF32AsF32(
+        allocator,
+        runner_batch.rs_cache.?.get_r_l(0),
+        runner_batch.buf_ctx,
+        @as(usize, @intCast(fixture.hparams.n_embd_r())) * prompt_tokens.len,
+        0,
+    );
+    defer allocator.free(replay_r_prefix);
+
+    const replay_s_prefix = try readColumnF16OrF32AsF32(
+        allocator,
+        runner_batch.rs_cache.?.get_s_l(0),
+        runner_batch.buf_ctx,
+        @as(usize, @intCast(fixture.hparams.n_embd_s())) * prompt_tokens.len,
+        0,
+    );
+    defer allocator.free(replay_s_prefix);
+
+    try cliTestExpectSliceApproxEq("qwen3next replay r-cache prefix", replay_r_prefix, seq_prompt_logits.r_prefix, 0.04);
+    try cliTestExpectSliceApproxEq("qwen3next replay s-cache prefix", replay_s_prefix, seq_prompt_logits.s_prefix, 0.04);
+
+    const replay_decode_logits = try runner_batch.evalToken(allocator, decode_token, 2);
+    defer allocator.free(replay_decode_logits);
+
+    try cliTestExpectSliceApproxEq("qwen3next recurrent decode logits after replay", replay_decode_logits, seq_prompt_logits.decode_logits, 0.08);
+    try cliTestExpectArgmaxMatches("qwen3next recurrent decode logits after replay", replay_decode_logits, seq_prompt_logits.decode_logits);
+}
+
+test "cli: deepseek r1 real model keeps uploads, logits, and kv cache consistent across seq, prefill, and replay" {
+    const allocator = std.testing.allocator;
+
+    const explicit_model_path = env_compat.getenv("ZILLAMA_TEST_MODEL_PATH");
+    if (!envBoolValue("ZILLAMA_ENABLE_REAL_MODEL_E2E", false) and explicit_model_path == null) {
+        return error.SkipZigTest;
+    }
+
+    const model_path = explicit_model_path orelse cliTestDeepSeekR1DefaultModelPath;
+    const probe = try std.Io.Dir.openFileAbsolute(std.testing.io, model_path, .{});
+    probe.close(std.testing.io);
+
+    var loaded = try model_loader_gguf.load(allocator, model_path);
+    defer loaded.deinit();
+
+    var tok = try tokenizer_mod.Tokenizer.init(allocator, &loaded.gguf_ctx);
+    defer tok.deinit();
+
+    const prompt_tokens_raw = try tok.encode(allocator, "What is 2+2?");
+    defer allocator.free(prompt_tokens_raw);
+
+    var prompt_tokens_with_bos = try maybePrependBos(allocator, &tok, prompt_tokens_raw);
+    defer if (prompt_tokens_with_bos.ptr != prompt_tokens_raw.ptr) allocator.free(prompt_tokens_with_bos);
+
+    const prompt_len: usize = @min(prompt_tokens_with_bos.len, 6);
+    const prompt_tokens = prompt_tokens_with_bos[0..prompt_len];
+    if (prompt_tokens.len < 3) return error.SkipZigTest;
+
+    const prompt_start_pos: i32 = 0;
+    const prompt_positions_to_check = prompt_tokens.len;
+    const decode_positions_to_check = prompt_tokens.len + 1;
+
+    const hparams = try buildHparams(&loaded.gguf_ctx);
+    var cparams_template = buildCparams(&loaded.gguf_ctx);
+    const required_ctx: u32 = @intCast(prompt_tokens.len + 2);
+    const test_ctx: u32 = if (required_ctx < 32) 32 else required_ctx;
+    cparams_template.n_ctx = test_ctx;
+    cparams_template.n_ctx_seq = test_ctx;
+    cparams_template.n_batch = test_ctx;
+    cparams_template.n_ubatch = test_ctx;
+    cparams_template.n_seq_max = 1;
+
+    vk_instance.instanceInit(allocator) catch return error.SkipZigTest;
+    defer vk_instance.instanceDeinit();
+
+    _ = backend_mod.getRegistry(allocator) catch return error.SkipZigTest;
+    defer backend_mod.deinitRegistry();
+
+    defer buffer_context.deinitGlobalContext(allocator);
+
+    const dev = device_init.getDevice(allocator, 0) catch return error.SkipZigTest;
+    if (buffer_context.getGlobalContext() == null) {
+        buffer_context.initGlobalContext(allocator, dev) catch return error.SkipZigTest;
+    }
+    if (!buffer_context.setActiveDevice(dev.idx)) return error.SkipZigTest;
+
+    const seq_state = blk: {
+        var runner_seq = try ModelRunner.init(allocator, &loaded, hparams, &cparams_template);
+        defer runner_seq.deinit(allocator);
+        runner_seq.bindInputPointers();
+
+        try std.testing.expect(runner_seq.rs_cache == null);
+        try std.testing.expect(runner_seq.kv_cache.n_layer > 0);
+
+        var selected_layers: [3]usize = undefined;
+        var selected_layer_count: usize = 0;
+        selected_layers[selected_layer_count] = 0;
+        selected_layer_count += 1;
+
+        const last_layer = runner_seq.kv_cache.n_layer - 1;
+        const mid_layer = runner_seq.kv_cache.n_layer / 2;
+        if (mid_layer != 0 and mid_layer != last_layer) {
+            selected_layers[selected_layer_count] = mid_layer;
+            selected_layer_count += 1;
+        }
+        if (last_layer != 0 and last_layer != mid_layer) {
+            selected_layers[selected_layer_count] = last_layer;
+            selected_layer_count += 1;
+        }
+
+        var last_prompt_logits: ?[]f32 = null;
+        defer if (last_prompt_logits) |logits| allocator.free(logits);
+
+        for (prompt_tokens, 0..) |token, pos_idx| {
+            const logits = try runner_seq.evalToken(allocator, token, prompt_start_pos + @as(i32, @intCast(pos_idx)));
+            if (last_prompt_logits) |prev| allocator.free(prev);
+            last_prompt_logits = logits;
+        }
+
+        const prompt_logits = last_prompt_logits.?;
+        last_prompt_logits = null;
+        errdefer allocator.free(prompt_logits);
+
+        const next_token_idx = cliTestArgmax(prompt_logits);
+        const next_token: tokenizer_mod.TokenId = @intCast(next_token_idx);
+
+        var prefill_k: [3][]f32 = undefined;
+        var prefill_v: [3][]f32 = undefined;
+        var prefill_allocated: usize = 0;
+        errdefer {
+            while (prefill_allocated > 0) : (prefill_allocated -= 1) {
+                allocator.free(prefill_k[prefill_allocated - 1]);
+                allocator.free(prefill_v[prefill_allocated - 1]);
+            }
+        }
+        for (selected_layers[0..selected_layer_count], 0..) |layer_idx, layer_slot| {
+            const k_prefix = try cliTestReadKvCachePrefix(allocator, &runner_seq.kv_cache, runner_seq.buf_ctx, layer_idx, prompt_positions_to_check, .k);
+            const v_prefix = cliTestReadKvCachePrefix(allocator, &runner_seq.kv_cache, runner_seq.buf_ctx, layer_idx, prompt_positions_to_check, .v) catch |err| {
+                allocator.free(k_prefix);
+                return err;
+            };
+            prefill_k[layer_slot] = k_prefix;
+            prefill_v[layer_slot] = v_prefix;
+            prefill_allocated += 1;
+        }
+
+        const decode_logits = try runner_seq.evalToken(allocator, next_token, prompt_start_pos + @as(i32, @intCast(prompt_tokens.len)));
+        errdefer allocator.free(decode_logits);
+
+        var decode_k: [3][]f32 = undefined;
+        var decode_v: [3][]f32 = undefined;
+        var decode_allocated: usize = 0;
+        errdefer {
+            while (decode_allocated > 0) : (decode_allocated -= 1) {
+                allocator.free(decode_k[decode_allocated - 1]);
+                allocator.free(decode_v[decode_allocated - 1]);
+            }
+        }
+        for (selected_layers[0..selected_layer_count], 0..) |layer_idx, layer_slot| {
+            const k_prefix = try cliTestReadKvCachePrefix(allocator, &runner_seq.kv_cache, runner_seq.buf_ctx, layer_idx, decode_positions_to_check, .k);
+            const v_prefix = cliTestReadKvCachePrefix(allocator, &runner_seq.kv_cache, runner_seq.buf_ctx, layer_idx, decode_positions_to_check, .v) catch |err| {
+                allocator.free(k_prefix);
+                return err;
+            };
+            decode_k[layer_slot] = k_prefix;
+            decode_v[layer_slot] = v_prefix;
+            decode_allocated += 1;
+        }
+
+        break :blk .{
+            .selected_layers = selected_layers,
+            .selected_layer_count = selected_layer_count,
+            .next_token = next_token,
+            .prompt_logits = prompt_logits,
+            .decode_logits = decode_logits,
+            .prefill_k = prefill_k,
+            .prefill_v = prefill_v,
+            .decode_k = decode_k,
+            .decode_v = decode_v,
+        };
+    };
+    defer allocator.free(seq_state.prompt_logits);
+    defer allocator.free(seq_state.decode_logits);
+    defer {
+        for (0..seq_state.selected_layer_count) |i| {
+            allocator.free(seq_state.prefill_k[i]);
+            allocator.free(seq_state.prefill_v[i]);
+            allocator.free(seq_state.decode_k[i]);
+            allocator.free(seq_state.decode_v[i]);
+        }
+    }
+
+    const expected_tokens = try allocator.alloc(i32, prompt_tokens.len);
+    defer allocator.free(expected_tokens);
+    const expected_positions = try allocator.alloc(i32, prompt_tokens.len);
+    defer allocator.free(expected_positions);
+    for (prompt_tokens, 0..) |token, idx| {
+        expected_tokens[idx] = @intCast(token);
+        expected_positions[idx] = prompt_start_pos + @as(i32, @intCast(idx));
+    }
+
+    var cparams_batch = cparams_template;
+    var runner_batch = try ModelRunner.init(allocator, &loaded, hparams, &cparams_batch);
+    defer runner_batch.deinit(allocator);
+    runner_batch.bindInputPointers();
+
+    try std.testing.expect(runner_batch.rs_cache == null);
+
+    const prefill_variant = try runner_batch.getOrBuildPrefillVariant(allocator, prompt_tokens.len);
+    try std.testing.expect(prefill_variant.res.t_tokens != null);
+    try std.testing.expect(prefill_variant.res.t_pos != null);
+
+    const batch_prompt_logits = try runner_batch.evalBatch(allocator, prompt_tokens, prompt_start_pos);
+    defer allocator.free(batch_prompt_logits);
+
+    const uploaded_tokens = try cliTestReadTensorI32(allocator, prefill_variant.res.t_tokens.?, runner_batch.buf_ctx, prompt_tokens.len);
+    defer allocator.free(uploaded_tokens);
+    const uploaded_positions = try cliTestReadTensorI32(allocator, prefill_variant.res.t_pos.?, runner_batch.buf_ctx, prompt_tokens.len);
+    defer allocator.free(uploaded_positions);
+
+    try cliTestExpectI32SliceEq("deepseek r1 prefill token upload", uploaded_tokens, expected_tokens);
+    try cliTestExpectI32SliceEq("deepseek r1 prefill position upload", uploaded_positions, expected_positions);
+
+    for (seq_state.selected_layers[0..seq_state.selected_layer_count], 0..) |layer_idx, layer_slot| {
+        const batch_prefill_k = try cliTestReadKvCachePrefix(allocator, &runner_batch.kv_cache, runner_batch.buf_ctx, layer_idx, prompt_positions_to_check, .k);
+        defer allocator.free(batch_prefill_k);
+        const batch_prefill_v = try cliTestReadKvCachePrefix(allocator, &runner_batch.kv_cache, runner_batch.buf_ctx, layer_idx, prompt_positions_to_check, .v);
+        defer allocator.free(batch_prefill_v);
+
+        var label_buf: [96]u8 = undefined;
+        const k_label = try std.fmt.bufPrint(&label_buf, "deepseek r1 prefill k-cache layer {}", .{layer_idx});
+        try cliTestExpectSliceApproxEq(k_label, batch_prefill_k, seq_state.prefill_k[layer_slot], 0.08);
+
+        var v_label_buf: [96]u8 = undefined;
+        const v_label = try std.fmt.bufPrint(&v_label_buf, "deepseek r1 prefill v-cache layer {}", .{layer_idx});
+        try cliTestExpectSliceApproxEq(v_label, batch_prefill_v, seq_state.prefill_v[layer_slot], 0.08);
+    }
+
+    try cliTestExpectSliceApproxEq("deepseek r1 prompt logits", batch_prompt_logits, seq_state.prompt_logits, 0.12);
+    try cliTestExpectArgmaxMatches("deepseek r1 prompt logits", batch_prompt_logits, seq_state.prompt_logits);
+
+    const batch_decode_logits = try runner_batch.evalToken(allocator, seq_state.next_token, prompt_start_pos + @as(i32, @intCast(prompt_tokens.len)));
+    defer allocator.free(batch_decode_logits);
+
+    for (seq_state.selected_layers[0..seq_state.selected_layer_count], 0..) |layer_idx, layer_slot| {
+        const batch_decode_k = try cliTestReadKvCachePrefix(allocator, &runner_batch.kv_cache, runner_batch.buf_ctx, layer_idx, decode_positions_to_check, .k);
+        defer allocator.free(batch_decode_k);
+        const batch_decode_v = try cliTestReadKvCachePrefix(allocator, &runner_batch.kv_cache, runner_batch.buf_ctx, layer_idx, decode_positions_to_check, .v);
+        defer allocator.free(batch_decode_v);
+
+        var label_buf: [96]u8 = undefined;
+        const k_label = try std.fmt.bufPrint(&label_buf, "deepseek r1 decode k-cache layer {}", .{layer_idx});
+        try cliTestExpectSliceApproxEq(k_label, batch_decode_k, seq_state.decode_k[layer_slot], 0.08);
+
+        var v_label_buf: [96]u8 = undefined;
+        const v_label = try std.fmt.bufPrint(&v_label_buf, "deepseek r1 decode v-cache layer {}", .{layer_idx});
+        try cliTestExpectSliceApproxEq(v_label, batch_decode_v, seq_state.decode_v[layer_slot], 0.08);
+    }
+
+    try cliTestExpectSliceApproxEq("deepseek r1 decode logits after prefill", batch_decode_logits, seq_state.decode_logits, 0.12);
+    try cliTestExpectArgmaxMatches("deepseek r1 decode logits after prefill", batch_decode_logits, seq_state.decode_logits);
+
+    try runner_batch.resetAndReplayTokens(allocator, prompt_tokens);
+
+    try std.testing.expect(runner_batch.rs_cache == null);
+
+    for (seq_state.selected_layers[0..seq_state.selected_layer_count], 0..) |layer_idx, layer_slot| {
+        const replay_prefill_k = try cliTestReadKvCachePrefix(allocator, &runner_batch.kv_cache, runner_batch.buf_ctx, layer_idx, prompt_positions_to_check, .k);
+        defer allocator.free(replay_prefill_k);
+        const replay_prefill_v = try cliTestReadKvCachePrefix(allocator, &runner_batch.kv_cache, runner_batch.buf_ctx, layer_idx, prompt_positions_to_check, .v);
+        defer allocator.free(replay_prefill_v);
+
+        var label_buf: [96]u8 = undefined;
+        const k_label = try std.fmt.bufPrint(&label_buf, "deepseek r1 replay k-cache layer {}", .{layer_idx});
+        try cliTestExpectSliceApproxEq(k_label, replay_prefill_k, seq_state.prefill_k[layer_slot], 0.08);
+
+        var v_label_buf: [96]u8 = undefined;
+        const v_label = try std.fmt.bufPrint(&v_label_buf, "deepseek r1 replay v-cache layer {}", .{layer_idx});
+        try cliTestExpectSliceApproxEq(v_label, replay_prefill_v, seq_state.prefill_v[layer_slot], 0.08);
+    }
+
+    const replay_decode_logits = try runner_batch.evalToken(allocator, seq_state.next_token, prompt_start_pos + @as(i32, @intCast(prompt_tokens.len)));
+    defer allocator.free(replay_decode_logits);
+
+    for (seq_state.selected_layers[0..seq_state.selected_layer_count], 0..) |layer_idx, layer_slot| {
+        const replay_decode_k = try cliTestReadKvCachePrefix(allocator, &runner_batch.kv_cache, runner_batch.buf_ctx, layer_idx, decode_positions_to_check, .k);
+        defer allocator.free(replay_decode_k);
+        const replay_decode_v = try cliTestReadKvCachePrefix(allocator, &runner_batch.kv_cache, runner_batch.buf_ctx, layer_idx, decode_positions_to_check, .v);
+        defer allocator.free(replay_decode_v);
+
+        var label_buf: [96]u8 = undefined;
+        const k_label = try std.fmt.bufPrint(&label_buf, "deepseek r1 replay decode k-cache layer {}", .{layer_idx});
+        try cliTestExpectSliceApproxEq(k_label, replay_decode_k, seq_state.decode_k[layer_slot], 0.08);
+
+        var v_label_buf: [96]u8 = undefined;
+        const v_label = try std.fmt.bufPrint(&v_label_buf, "deepseek r1 replay decode v-cache layer {}", .{layer_idx});
+        try cliTestExpectSliceApproxEq(v_label, replay_decode_v, seq_state.decode_v[layer_slot], 0.08);
+    }
+
+    try cliTestExpectSliceApproxEq("deepseek r1 decode logits after replay", replay_decode_logits, seq_state.decode_logits, 0.12);
+    try cliTestExpectArgmaxMatches("deepseek r1 decode logits after replay", replay_decode_logits, seq_state.decode_logits);
 }

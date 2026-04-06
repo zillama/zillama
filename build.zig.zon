@@ -25,21 +25,16 @@
     .fingerprint = 0x744e394d7c81ccc4, // Changing this has security and trust implications.
     // Tracks the earliest Zig version that the package considers to be a
     // supported use case.
-    .minimum_zig_version = "0.16.0-dev.1484+d0ba6642b",
+    .minimum_zig_version = "0.16.0-dev.3121+d34b868bc",
     // This field is optional.
     // Each dependency must either provide a `url` and `hash`, or a `path`.
     // `zig build --fetch` can be used to fetch all dependencies of a package, recursively.
     // Once all dependencies are fetched, `zig build` no longer requires
     // internet connectivity.
     .dependencies = .{
-        // vulkan-zig: Vulkan binding generator for Zig with runtime loading
-        // Using master branch for Zig 0.16-dev
-        .vulkan_zig = .{
-            .path = "third_party/vulkan_zig",
-        },
-        // Vulkan-Headers: Contains vk.xml registry for generating bindings
-        .vulkan_headers = .{
-            .path = "third_party/Vulkan-Headers",
+        .ggml_zig = .{
+            .url = "git+https://github.com/zillama/ggml-zig?ref=0.0.1#df77b3ff7bf42dfea9eae9c79e5bebc36d5966bd",
+            .hash = "ggml_zig-0.0.1-hPWOd7upLgPyM86MhVUlVZeJBOPTFaCbr2EOJHXt3zWJ",
         },
     },
     // Specifies the set of files and directories that are included in this package.

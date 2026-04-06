@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const ggml = @import("ggml");
+const Timer = @import("time_compat").Timer;
 
 const BENCHMARK_ITERATIONS = 100;
 const MATRIX_SIZE = 512; // 512x512 matrices
@@ -79,7 +80,7 @@ fn benchmarkVectorAdd(allocator: std.mem.Allocator, device_count: usize) !void {
     defer allocator.free(cpu_result);
 
     // CPU benchmark
-    var cpu_timer = try std.time.Timer.start();
+    var cpu_timer = try Timer.start();
     for (0..BENCHMARK_ITERATIONS) |_| {
         cpuVectorAdd(a_data, b_data, cpu_result);
     }
@@ -115,7 +116,7 @@ fn benchmarkVectorAdd(allocator: std.mem.Allocator, device_count: usize) !void {
         // Warmup to avoid first-run compilation/alloc costs skewing the average.
         try vk_backend.backendGraphCompute(backend_ctx, &cgraph);
 
-        var gpu_timer = try std.time.Timer.start();
+        var gpu_timer = try Timer.start();
         for (0..BENCHMARK_ITERATIONS) |_| {
             try vk_backend.backendGraphCompute(backend_ctx, &cgraph);
         }
@@ -146,7 +147,7 @@ fn benchmarkMatMul(allocator: std.mem.Allocator, device_count: usize) !void {
     defer allocator.free(cpu_result);
 
     // CPU benchmark
-    var cpu_timer = try std.time.Timer.start();
+    var cpu_timer = try Timer.start();
     for (0..BENCHMARK_ITERATIONS) |_| {
         cpuMatMul(a_data, b_data, cpu_result, MATRIX_SIZE, MATRIX_SIZE, MATRIX_SIZE);
     }
@@ -179,7 +180,7 @@ fn benchmarkMatMul(allocator: std.mem.Allocator, device_count: usize) !void {
 
         try vk_backend.backendGraphCompute(backend_ctx, &cgraph);
 
-        var gpu_timer = try std.time.Timer.start();
+        var gpu_timer = try Timer.start();
         for (0..BENCHMARK_ITERATIONS) |_| {
             try vk_backend.backendGraphCompute(backend_ctx, &cgraph);
         }
@@ -208,7 +209,7 @@ fn benchmarkMultiAdd(allocator: std.mem.Allocator, device_count: usize) !void {
         val.* = 1.0;
     }
 
-    var cpu_timer = try std.time.Timer.start();
+    var cpu_timer = try Timer.start();
     for (0..BENCHMARK_ITERATIONS) |_| {
         const result_offset: usize = 0;
         for (0..num_adds) |i| {
@@ -251,7 +252,7 @@ fn benchmarkMultiAdd(allocator: std.mem.Allocator, device_count: usize) !void {
 
         try vk_backend.backendGraphCompute(backend_ctx, &cgraph);
 
-        var gpu_timer = try std.time.Timer.start();
+        var gpu_timer = try Timer.start();
         for (0..BENCHMARK_ITERATIONS) |_| {
             try vk_backend.backendGraphCompute(backend_ctx, &cgraph);
         }
@@ -351,7 +352,7 @@ fn benchmarkTrueMultiDevicePass(allocator: std.mem.Allocator, dev0_idx: usize, d
 
     // Timed run. Force ownership each iteration so migrations happen every loop (stable comparison).
     vulkan.buffer_context.resetMultiDeviceStats();
-    var timer = try std.time.Timer.start();
+    var timer = try Timer.start();
     const iters: usize = 50;
     for (0..iters) |_| {
         vulkan.buffer_context.setTensorOwner(a0, dev0_idx);
@@ -382,7 +383,7 @@ fn benchmarkTrueMultiDevice(allocator: std.mem.Allocator) !void {
 }
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 

@@ -271,7 +271,7 @@ pub const llm_build_glm4 = struct {
 };
 
 test "glm4 builder: builds tiny graph" {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 

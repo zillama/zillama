@@ -1,5 +1,4 @@
 const std = @import("std");
-const shader_config = @import("src/ggml/backends/vulkan/pipeline/shaders/shader_config_minimal.zig");
 
 // Although this function looks imperative, it does not perform the build
 // directly and instead it mutates the build graph (`b`) that will be then
@@ -31,63 +30,28 @@ pub fn build(b: *std.Build) void {
     // Plumb this build option through to Zig's test runner flag `--test-filter`.
     const test_filter = b.option([]const u8, "test-filter", "Run only tests matching this substring");
 
-    // =========================================================================
-    // Vulkan Shader Compilation (Using comptime shader catalog)
-    // =========================================================================
-    const compile_shaders_step = b.step("shaders", "Compile Vulkan compute shaders to SPIR-V");
-    const shader_dir = "src/ggml/backends/vulkan/pipeline/shaders";
-
-    // Iterate through shader catalog
-    for (shader_config.shader_catalog) |config| {
-        const src_path = b.fmt("{s}/src/{s}.comp", .{ shader_dir, config.name });
-        const out_path = b.fmt("{s}/generated/{s}.spv", .{ shader_dir, config.name });
-        const include_arg = b.fmt("-I{s}/src", .{shader_dir});
-
-        // Some entries in the minimal catalog are shipped only as precompiled SPIR-V.
-        // Skip compilation if the corresponding GLSL source isn't present.
-        std.fs.cwd().access(src_path, .{}) catch continue;
-
-        // Compile GLSL to SPIR-V using glslc (supports #include directives natively)
-        const compile_cmd = b.addSystemCommand(&[_][]const u8{
-            "glslc",
-            "-fshader-stage=compute", // Specify compute shader
-            "--target-env=vulkan1.2", // Vulkan 1.2 target
-            include_arg, // Include directory for .glsl headers
-            "-o",
-            out_path,
-            src_path,
-        });
-
-        compile_shaders_step.dependOn(&compile_cmd.step);
-    }
-
-    // Get the Vulkan registry from vulkan-headers dependency
-    const vulkan_headers = b.dependency("vulkan_headers", .{});
-    const registry = vulkan_headers.path("registry/vk.xml");
-
-    // Get vulkan-zig module with the registry path
-    const vulkan = b.dependency("vulkan_zig", .{
-        .registry = registry,
-    }).module("vulkan-zig");
-
-    // Expose ggml as a separate module backed by the Zig bindings in `src/ggml/ggml.zig`.
-    const ggml_mod = b.addModule("ggml", .{
-        .root_source_file = b.path("src/ggml/ggml.zig"),
+    const ggml_dep = b.dependency("ggml_zig", .{
         .target = target,
-        .imports = &.{
-            .{ .name = "vulkan", .module = vulkan },
-        },
+        .optimize = optimize,
+    });
+    const ggml_mod = ggml_dep.module("ggml");
+    const time_compat_mod = b.addModule("time_compat", .{
+        .root_source_file = b.path("src/time_compat.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const env_compat_mod = b.addModule("env_compat", .{
+        .root_source_file = b.path("src/env_compat.zig"),
+        .target = target,
+        .optimize = optimize,
     });
 
     // Expose the main `zillama` library module implemented in `src/llama.zig`.
     const mod = b.addModule("zillama", .{
         .root_source_file = b.path("src/llama.zig"),
         .target = target,
-        // `src/llama.zig` (and files it imports by path) expects the Vulkan
-        // bindings to be available as a module import named "vulkan".
         .imports = &.{
             .{ .name = "ggml", .module = ggml_mod },
-            .{ .name = "vulkan", .module = vulkan },
         },
     });
 
@@ -125,7 +89,6 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "zillama", .module = mod },
                 .{ .name = "ggml", .module = ggml_mod },
-                .{ .name = "vulkan", .module = vulkan },
             },
         }),
     });
@@ -210,7 +173,10 @@ pub fn build(b: *std.Build) void {
         run_exe_tests.addArgs(&.{ "--test-filter", filter });
     }
 
-    // Multi-GPU fusion tests
+    // CPU-only fusion reference tests.
+    // These tests validate local algebra/reference loops and do not execute
+    // backend shaders. Keep them out of the main correctness lane so
+    // `zig build test` reflects executable backend coverage.
     const fusion_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/fusion_test.zig"),
@@ -228,6 +194,9 @@ pub fn build(b: *std.Build) void {
         run_fusion_tests.addArgs(&.{ "--test-filter", filter });
     }
 
+    const fusion_reference_step = b.step("test-fusion-reference", "Run CPU fusion reference tests (no backend execution)");
+    fusion_reference_step.dependOn(&run_fusion_tests.step);
+
     // Multi-GPU backend tests
     const multi_gpu_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -236,7 +205,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "ggml", .module = ggml_mod },
-                .{ .name = "vulkan", .module = vulkan },
+                .{ .name = "env_compat", .module = env_compat_mod },
             },
         }),
         .test_runner = simple_test_runner,
@@ -245,6 +214,24 @@ pub fn build(b: *std.Build) void {
     const run_multi_gpu_tests = b.addRunArtifact(multi_gpu_tests);
     if (test_filter) |filter| {
         run_multi_gpu_tests.addArgs(&.{ "--test-filter", filter });
+    }
+
+    const permute_p021_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/permute_p021_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "ggml", .module = ggml_mod },
+                .{ .name = "time_compat", .module = time_compat_mod },
+            },
+        }),
+        .test_runner = simple_test_runner,
+    });
+    permute_p021_tests.root_module.link_libc = true;
+    const run_permute_p021_tests = b.addRunArtifact(permute_p021_tests);
+    if (test_filter) |filter| {
+        run_permute_p021_tests.addArgs(&.{ "--test-filter", filter });
     }
 
     // Fusion benchmark tests (large tensors, performance)
@@ -265,57 +252,17 @@ pub fn build(b: *std.Build) void {
         run_fusion_bench.addArgs(&.{ "--test-filter", filter });
     }
 
-    // Vulkan backend unit/integration tests (aggregated entrypoint)
-    const vulkan_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/ggml/vulkan_test_suite.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "vulkan", .module = vulkan },
-                .{ .name = "ggml", .module = ggml_mod },
-            },
-        }),
-        .test_runner = simple_test_runner,
-    });
-    vulkan_tests.root_module.link_libc = true;
-    const run_vulkan_tests = b.addRunArtifact(vulkan_tests);
-    if (test_filter) |filter| {
-        run_vulkan_tests.addArgs(&.{ "--test-filter", filter });
-    }
-
-    // Vulkan backend end-to-end tests (separate lane)
-    const vulkan_e2e_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/ggml/vulkan_e2e_suite.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "vulkan", .module = vulkan },
-                .{ .name = "ggml", .module = ggml_mod },
-            },
-        }),
-        .test_runner = simple_test_runner,
-    });
-    vulkan_e2e_tests.root_module.link_libc = true;
-    const run_vulkan_e2e_tests = b.addRunArtifact(vulkan_e2e_tests);
-    if (test_filter) |filter| {
-        run_vulkan_e2e_tests.addArgs(&.{ "--test-filter", filter });
-    }
-
     // A top level step for running all tests. dependOn can be called multiple
     // times and since the two run steps do not depend on one another, this will
     // make the two of them run in parallel.
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
-    test_step.dependOn(&run_fusion_tests.step);
     test_step.dependOn(&run_multi_gpu_tests.step);
-    test_step.dependOn(&run_vulkan_tests.step);
+    test_step.dependOn(&run_permute_p021_tests.step);
 
     const e2e_step = b.step("test-e2e", "Run end-to-end tests (may require GPU/model files)");
     e2e_step.dependOn(test_step);
-    e2e_step.dependOn(&run_vulkan_e2e_tests.step);
 
     // GPU vs CPU benchmark executable
     const gpu_bench_exe = b.addExecutable(.{
@@ -326,6 +273,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "ggml", .module = ggml_mod },
+                .{ .name = "time_compat", .module = time_compat_mod },
             },
         }),
     });

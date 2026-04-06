@@ -39,6 +39,7 @@ Thumbs.db
 # Zig build files #
 .zig-cache/
 zig-out/
+zig-pkg/
 
 # Vendor
 vendor/

@@ -295,7 +295,7 @@ pub const llm_build_olmo2_iswa = struct {
 };
 
 test "olmo2 builder: builds tiny graph" {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 

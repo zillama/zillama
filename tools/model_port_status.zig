@@ -42,17 +42,17 @@ fn collectVendorBuilders(arena: std.mem.Allocator, text: []const u8) !std.String
     return set;
 }
 
-fn collectZigBuilders(arena: std.mem.Allocator, root: std.fs.Dir) !std.StringHashMap(void) {
+fn collectZigBuilders(arena: std.mem.Allocator, io: std.Io, root: std.Io.Dir) !std.StringHashMap(void) {
     var set = std.StringHashMap(void).init(arena);
 
     var walker = try root.walk(arena);
     defer walker.deinit();
 
-    while (try walker.next()) |entry| {
+    while (try walker.next(io)) |entry| {
         if (entry.kind != .file) continue;
         if (!std.mem.endsWith(u8, entry.path, ".zig")) continue;
 
-        const data = try root.readFileAlloc(entry.path, arena, std.Io.Limit.limited(16 * 1024 * 1024));
+        const data = try root.readFileAlloc(io, entry.path, arena, std.Io.Limit.limited(16 * 1024 * 1024));
 
         const needle = "pub const llm_build_";
         var pos: usize = 0;
@@ -253,32 +253,32 @@ fn dumpMissingArches(
     }
 }
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+pub fn main(init: std.process.Init) !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
 
     var arena_state = std.heap.ArenaAllocator.init(gpa.allocator());
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const cwd = std.fs.cwd();
+    const cwd = std.Io.Dir.cwd();
 
     // Vendor builders
     {
-        const text = try cwd.readFileAlloc(Paths.vendor_models_h, arena, std.Io.Limit.limited(64 * 1024 * 1024));
+        const text = try cwd.readFileAlloc(init.io, Paths.vendor_models_h, arena, std.Io.Limit.limited(64 * 1024 * 1024));
         const vendor_builders = try collectVendorBuilders(arena, text);
 
         // Zig builders
-        var models_dir = try cwd.openDir(Paths.zig_models_glob_root, .{ .iterate = true });
-        defer models_dir.close();
-        const zig_builders = try collectZigBuilders(arena, models_dir);
+        var models_dir = try cwd.openDir(init.io, Paths.zig_models_glob_root, .{ .iterate = true });
+        defer models_dir.close(init.io);
+        const zig_builders = try collectZigBuilders(arena, init.io, models_dir);
 
         // Arch enums
-        const arch_text = try cwd.readFileAlloc(Paths.zig_llm_arch_zig, arena, std.Io.Limit.limited(8 * 1024 * 1024));
+        const arch_text = try cwd.readFileAlloc(init.io, Paths.zig_llm_arch_zig, arena, std.Io.Limit.limited(8 * 1024 * 1024));
         const all_arches = try collectEnumArches(arena, arch_text);
 
         // Dispatch arches
-        const llama_text = try cwd.readFileAlloc(Paths.zig_llama_zig, arena, std.Io.Limit.limited(32 * 1024 * 1024));
+        const llama_text = try cwd.readFileAlloc(init.io, Paths.zig_llama_zig, arena, std.Io.Limit.limited(32 * 1024 * 1024));
         const dispatched = try collectDispatchedArches(arena, llama_text);
 
         const w = PrintWriter{};

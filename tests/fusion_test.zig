@@ -1,11 +1,10 @@
-// Fusion Shader Correctness Tests (Fast Version)
+// CPU fusion reference tests (fast version).
 //
-// Tests for fusion shader implementations:
-// - Multi-add fusion (2-8 inputs)
-// - RMS normalization fusion
-// - ROPE fusion patterns
+// These tests only validate local algebra/reference loop shapes. They do not
+// execute Vulkan shaders or GGML backend kernels. Real execution coverage lives
+// under src/ggml/backends/vulkan/tests/.
 //
-// For performance benchmarks, see fusion_bench.zig
+// For performance-oriented CPU loop benchmarks, see fusion_bench.zig.
 
 const std = @import("std");
 const testing = std.testing;
@@ -16,10 +15,10 @@ const SMALL_SIZE: usize = 1024; // Fast tests
 const MEDIUM_SIZE: usize = 64 * 64; // Medium tests
 
 // ============================================================================
-// Fast Correctness Tests
+// Fast Reference Checks
 // ============================================================================
 
-test "fusion: multi_add_2 correctness" {
+test "fusion_reference: multi_add_2 algebra" {
     // Validate 2-input addition fusion: C = A + B + C
     const allocator = testing.allocator;
     const size = SMALL_SIZE;
@@ -63,7 +62,7 @@ test "fusion: multi_add_2 correctness" {
     std.debug.print("\n✅ Multi-add-2: max_diff = {e}\n", .{max_diff});
 }
 
-test "fusion: multi_add_8 correctness" {
+test "fusion_reference: multi_add_8 algebra" {
     // Validate 8-input addition fusion
     const allocator = testing.allocator;
     const size = SMALL_SIZE;
@@ -114,7 +113,7 @@ test "fusion: multi_add_8 correctness" {
     std.debug.print("\n✅ Multi-add-8: max_diff = {e}\n", .{max_diff});
 }
 
-test "fusion: rms_norm_mul correctness" {
+test "fusion_reference: rms_norm_mul algebra" {
     // Validate RMS normalization + scale fusion
     const allocator = testing.allocator;
     const size = SMALL_SIZE;
@@ -163,7 +162,7 @@ test "fusion: rms_norm_mul correctness" {
     std.debug.print("\n✅ RMS+MUL: max_diff = {e}\n", .{max_diff});
 }
 
-test "fusion: rope_basic correctness" {
+test "fusion_reference: rope_basic algebra" {
     // Validate basic ROPE (Rotary Position Embedding)
     const allocator = testing.allocator;
     const n_embd: usize = 64;
@@ -217,7 +216,7 @@ test "fusion: rope_basic correctness" {
     std.debug.print("\n✅ ROPE: rotated {} dimensions\n", .{n_rot});
 }
 
-test "fusion: matmul_bias correctness" {
+test "fusion_reference: matmul_bias algebra" {
     // Validate matrix multiply + bias fusion
     const allocator = testing.allocator;
     const M: usize = 32;
