@@ -224,19 +224,10 @@ fn readColumnF16OrF32AsF32(
 }
 
 fn formatChatmlTurn(allocator: std.mem.Allocator, role: []const u8, content: []const u8, add_assistant_prefix: bool) ![]u8 {
-    if (add_assistant_prefix) {
-        return std.fmt.allocPrint(
-            allocator,
-            "<|im_start|>{s}\n{s}<|im_end|>\n<|im_start|>assistant\n",
-            .{ role, content },
-        );
-    }
-
-    return std.fmt.allocPrint(
-        allocator,
-        "<|im_start|>{s}\n{s}<|im_end|>\n",
-        .{ role, content },
-    );
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    _ = try formatChatmlTurnInto(&out, allocator, role, content, add_assistant_prefix);
+    return out.toOwnedSlice(allocator);
 }
 
 fn maybePrependBos(allocator: std.mem.Allocator, tok: *tokenizer_mod.Tokenizer, tokens: []tokenizer_mod.TokenId) ![]tokenizer_mod.TokenId {
@@ -271,28 +262,60 @@ fn detectChatTemplateKind(chat_template: ?[]const u8) ChatTemplateKind {
     return .none;
 }
 
-fn formatUserTurnAuto(
+fn formatChatmlTurnInto(
+    out: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    role: []const u8,
+    content: []const u8,
+    add_assistant_prefix: bool,
+) ![]const u8 {
+    out.clearRetainingCapacity();
+    try out.appendSlice(allocator, "<|im_start|>");
+    try out.appendSlice(allocator, role);
+    try out.append(allocator, '\n');
+    try out.appendSlice(allocator, content);
+    try out.appendSlice(allocator, "<|im_end|>\n");
+    if (add_assistant_prefix) {
+        try out.appendSlice(allocator, "<|im_start|>assistant\n");
+    }
+    return out.items;
+}
+
+fn formatUserTurnAutoInto(
+    out: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
     kind: ChatTemplateKind,
     content: []const u8,
-) ![]u8 {
+) ![]const u8 {
+    out.clearRetainingCapacity();
     return switch (kind) {
-        .qwen3 => std.fmt.allocPrint(allocator, "<｜User｜>{s}<｜Assistant｜>", .{content}),
-        .chatml => formatChatmlTurn(allocator, "user", content, true),
-        .none => std.fmt.allocPrint(allocator, "{s}", .{content}),
+        .qwen3 => blk: {
+            try out.appendSlice(allocator, "<｜User｜>");
+            try out.appendSlice(allocator, content);
+            try out.appendSlice(allocator, "<｜Assistant｜>");
+            break :blk out.items;
+        },
+        .chatml => formatChatmlTurnInto(out, allocator, "user", content, true),
+        .none => blk: {
+            try out.appendSlice(allocator, content);
+            break :blk out.items;
+        },
     };
 }
 
-fn formatSystemPromptAuto(
+fn formatSystemPromptAutoInto(
+    out: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
     kind: ChatTemplateKind,
     content: []const u8,
-) ![]u8 {
+) ![]const u8 {
+    out.clearRetainingCapacity();
     return switch (kind) {
-        // Qwen3 templates usually concatenate a system prompt directly after BOS.
-        .qwen3 => std.fmt.allocPrint(allocator, "{s}", .{content}),
-        .chatml => formatChatmlTurn(allocator, "system", content, false),
-        .none => std.fmt.allocPrint(allocator, "{s}", .{content}),
+        .qwen3, .none => blk: {
+            try out.appendSlice(allocator, content);
+            break :blk out.items;
+        },
+        .chatml => formatChatmlTurnInto(out, allocator, "system", content, false),
     };
 }
 
@@ -314,6 +337,17 @@ fn shouldUseChatTemplate(opts: CliOptions, kind: ChatTemplateKind, prompt: []con
     return !textLooksLikeWrappedChat(kind, prompt);
 }
 
+fn decodeTokensScratch(
+    scratch: *RuntimeScratch,
+    tok: *const tokenizer_mod.Tokenizer,
+    allocator: std.mem.Allocator,
+    tokens: []const tokenizer_mod.TokenId,
+) ![]const u8 {
+    scratch.decoded_text.clearRetainingCapacity();
+    try tok.decodeAppend(allocator, &scratch.decoded_text, tokens);
+    return scratch.decoded_text.items;
+}
+
 const PrefillVariant = struct {
     n_tokens: usize,
     cgraph: ggml.ggml_cgraph,
@@ -322,6 +356,47 @@ const PrefillVariant = struct {
     pos_buf: []i32,
     rs_copy_buf: ?[]i32,
 };
+
+const RuntimeScratch = struct {
+    logits_f32: []f32 = &[_]f32{},
+    logits_f16: []u16 = &[_]u16{},
+    sample_idxs: []usize = &[_]usize{},
+    sample_probs: []f32 = &[_]f32{},
+    decoded_text: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *RuntimeScratch, allocator: std.mem.Allocator) void {
+        if (self.logits_f32.len != 0) allocator.free(self.logits_f32);
+        if (self.logits_f16.len != 0) allocator.free(self.logits_f16);
+        if (self.sample_idxs.len != 0) allocator.free(self.sample_idxs);
+        if (self.sample_probs.len != 0) allocator.free(self.sample_probs);
+        self.decoded_text.deinit(allocator);
+        self.* = .{};
+    }
+
+    fn ensureLogitsF32(self: *RuntimeScratch, allocator: std.mem.Allocator, rows: usize) ![]f32 {
+        return ensureOwnedCapacity(f32, allocator, &self.logits_f32, rows);
+    }
+
+    fn ensureLogitsF16(self: *RuntimeScratch, allocator: std.mem.Allocator, rows: usize) ![]u16 {
+        return ensureOwnedCapacity(u16, allocator, &self.logits_f16, rows);
+    }
+
+    fn ensureSampleIdxs(self: *RuntimeScratch, allocator: std.mem.Allocator, count: usize) ![]usize {
+        return ensureOwnedCapacity(usize, allocator, &self.sample_idxs, count);
+    }
+
+    fn ensureSampleProbs(self: *RuntimeScratch, allocator: std.mem.Allocator, count: usize) ![]f32 {
+        return ensureOwnedCapacity(f32, allocator, &self.sample_probs, count);
+    }
+};
+
+fn ensureOwnedCapacity(comptime T: type, allocator: std.mem.Allocator, buf: *[]T, needed: usize) ![]T {
+    if (buf.*.len < needed) {
+        if (buf.*.len != 0) allocator.free(buf.*);
+        buf.* = try allocator.alloc(T, needed);
+    }
+    return buf.*[0..needed];
+}
 
 fn tensorBase(t: *ggml.ggml_tensor_struct) *ggml.ggml_tensor_struct {
     var cur = t;
@@ -358,6 +433,56 @@ fn freeGraphBuffers(allocator: std.mem.Allocator, buf_ctx: *buffer_context.Buffe
             }
         }
     }
+}
+
+fn readColumnF16OrF32AsF32Scratch(
+    scratch: *RuntimeScratch,
+    allocator: std.mem.Allocator,
+    tensor: *ggml.ggml_tensor_struct,
+    buf_ctx: *buffer_context.BufferContext,
+    rows: usize,
+    col: usize,
+) ![]const f32 {
+    const buf = buf_ctx.getTensorBuffer(tensor) orelse return Error.BufferNotFound;
+    const start: u64 = buf_ctx.getTensorOffset(tensor) + @as(u64, @intCast(tensor.view_offs)) + @as(u64, @intCast(tensor.strides[1])) * @as(u64, @intCast(col));
+    const out = try scratch.ensureLogitsF32(allocator, rows);
+
+    switch (tensor.type_) {
+        .F32 => {
+            try vulkan_backend.buffer.bufferRead(
+                buf,
+                start,
+                @ptrCast(std.mem.sliceAsBytes(out).ptr),
+                @as(u64, @intCast(rows * @sizeOf(f32))),
+            );
+            return out;
+        },
+        .F16 => {
+            const tmp = try scratch.ensureLogitsF16(allocator, rows);
+            try vulkan_backend.buffer.bufferRead(
+                buf,
+                start,
+                @ptrCast(std.mem.sliceAsBytes(tmp).ptr),
+                @as(u64, @intCast(rows * @sizeOf(u16))),
+            );
+            for (tmp, 0..) |bits, i| {
+                out[i] = @as(f32, @floatCast(@as(f16, @bitCast(bits))));
+            }
+            return out;
+        },
+        else => return Error.InvalidMetadata,
+    }
+}
+
+fn readLogitsColumnF32Scratch(
+    scratch: *RuntimeScratch,
+    allocator: std.mem.Allocator,
+    tensor: *ggml.ggml_tensor_struct,
+    buf_ctx: *buffer_context.BufferContext,
+    vocab: usize,
+    col: usize,
+) ![]const f32 {
+    return readColumnF16OrF32AsF32Scratch(scratch, allocator, tensor, buf_ctx, vocab, col);
 }
 
 pub fn run(allocator: std.mem.Allocator, model_path: []const u8, opts: CliOptions) !void {
@@ -450,16 +575,17 @@ pub fn run(allocator: std.mem.Allocator, model_path: []const u8, opts: CliOption
     const chat_template = loaded.gguf_ctx.kvGetString("tokenizer.chat_template") catch "";
     const chat_kind: ChatTemplateKind = detectChatTemplateKind(if (chat_template.len == 0) null else chat_template);
 
+    var input_text_buf = std.ArrayList(u8).empty;
+    defer input_text_buf.deinit(allocator);
+
     if (prompt.len != 0) {
         // Treat any initial prompt as a system message and feed it into the session.
         if (shouldUseChatTemplate(opts, chat_kind, prompt)) {
-            const sys_text = try formatSystemPromptAuto(allocator, chat_kind, prompt);
-            defer allocator.free(sys_text);
+            const sys_text = try formatSystemPromptAutoInto(&input_text_buf, allocator, chat_kind, prompt);
             // Keep prefill single-token to reduce VRAM pressure.
             try session.feedText(allocator, &tok, sys_text, 1);
         } else if (opts.chatml) {
-            const sys_text = try formatChatmlTurn(allocator, "system", prompt, false);
-            defer allocator.free(sys_text);
+            const sys_text = try formatChatmlTurnInto(&input_text_buf, allocator, "system", prompt, false);
             // Keep prefill single-token to reduce VRAM pressure.
             try session.feedText(allocator, &tok, sys_text, 1);
         } else {
@@ -470,15 +596,15 @@ pub fn run(allocator: std.mem.Allocator, model_path: []const u8, opts: CliOption
 
     // Interactive loop: one model session + KV cache.
     var lr = LineReader.init(std.Io.File.stdin());
+    var line_buf = std.ArrayList(u8).empty;
+    defer line_buf.deinit(allocator);
     while (true) {
         std.debug.print("\n> ", .{});
-        const line_owned = try lr.readLineAlloc(allocator);
-        if (line_owned == null) break;
-        defer allocator.free(line_owned.?);
+        const line_full = try lr.readLineInto(allocator, &line_buf) orelse break;
 
-        var line_end = line_owned.?.len;
-        while (line_end > 0 and (line_owned.?[line_end - 1] == '\r' or line_owned.?[line_end - 1] == '\n')) : (line_end -= 1) {}
-        const line = line_owned.?[0..line_end];
+        var line_end = line_full.len;
+        while (line_end > 0 and (line_full[line_end - 1] == '\r' or line_full[line_end - 1] == '\n')) : (line_end -= 1) {}
+        const line = line_full[0..line_end];
         if (line.len == 0) continue;
 
         if (std.mem.startsWith(u8, line, "/")) {
@@ -496,20 +622,19 @@ pub fn run(allocator: std.mem.Allocator, model_path: []const u8, opts: CliOption
         }
 
         if (shouldUseChatTemplate(opts, chat_kind, line)) {
-            const input_text = try formatUserTurnAuto(allocator, chat_kind, line);
-            defer allocator.free(input_text);
+            const input_text = try formatUserTurnAutoInto(&input_text_buf, allocator, chat_kind, line);
             // Wrapping adds extra tokens; keep prefill single-token to reduce VRAM pressure.
             try session.feedText(allocator, &tok, input_text, 1);
         } else if (opts.chatml) {
-            const input_text = try formatChatmlTurn(allocator, "user", line, true);
-            defer allocator.free(input_text);
+            const input_text = try formatChatmlTurnInto(&input_text_buf, allocator, "user", line, true);
             // ChatML wrapping adds extra tokens; keep prefill single-token to reduce VRAM pressure.
             try session.feedText(allocator, &tok, input_text, 1);
         } else {
             // Feed user input (add a newline delimiter to separate turns).
-            const input_text = try std.fmt.allocPrint(allocator, "{s}\n", .{line});
-            defer allocator.free(input_text);
-            try session.feedText(allocator, &tok, input_text, opts.prefill_max_tokens);
+            input_text_buf.clearRetainingCapacity();
+            try input_text_buf.appendSlice(allocator, line);
+            try input_text_buf.append(allocator, '\n');
+            try session.feedText(allocator, &tok, input_text_buf.items, opts.prefill_max_tokens);
         }
         try session.generate(allocator, &tok, opts, prng.random());
     }
@@ -534,9 +659,8 @@ const LineReader = struct {
         return .{ .file = file };
     }
 
-    fn readLineAlloc(self: *LineReader, allocator: std.mem.Allocator) !?[]u8 {
-        var out = std.ArrayList(u8).empty;
-        errdefer out.deinit(allocator);
+    fn readLineInto(self: *LineReader, allocator: std.mem.Allocator, out: *std.ArrayList(u8)) !?[]const u8 {
+        out.clearRetainingCapacity();
 
         while (true) {
             if (self.start >= self.end) {
@@ -561,8 +685,15 @@ const LineReader = struct {
             }
         }
 
-        const slice = try out.toOwnedSlice(allocator);
-        return slice;
+        return out.items;
+    }
+
+    fn readLineAlloc(self: *LineReader, allocator: std.mem.Allocator) !?[]u8 {
+        var out = std.ArrayList(u8).empty;
+        errdefer out.deinit(allocator);
+
+        _ = try self.readLineInto(allocator, &out) orelse return null;
+        return out.toOwnedSlice(allocator);
     }
 };
 
@@ -578,22 +709,19 @@ fn runOnce(
     const stdout = std.Io.File.stdout();
     var summary: RunOnceSummary = .{};
 
-    var prompt_text_owned: ?[]u8 = null;
-    defer if (prompt_text_owned) |buf| allocator.free(buf);
+    var prompt_text_buf = std.ArrayList(u8).empty;
+    defer prompt_text_buf.deinit(allocator);
 
     const chat_template = loaded.gguf_ctx.kvGetString("tokenizer.chat_template") catch "";
     const chat_kind: ChatTemplateKind = detectChatTemplateKind(if (chat_template.len == 0) null else chat_template);
     const use_chat_template = shouldUseChatTemplate(opts, chat_kind, prompt);
 
-    const prompt_text: []const u8 = if (use_chat_template) blk: {
-        const wrapped = try formatUserTurnAuto(allocator, chat_kind, prompt);
-        prompt_text_owned = wrapped;
-        break :blk wrapped;
-    } else if (opts.chatml) blk: {
-        const wrapped = try formatChatmlTurn(allocator, "user", prompt, true);
-        prompt_text_owned = wrapped;
-        break :blk wrapped;
-    } else prompt;
+    const prompt_text: []const u8 = if (use_chat_template)
+        try formatUserTurnAutoInto(&prompt_text_buf, allocator, chat_kind, prompt)
+    else if (opts.chatml)
+        try formatChatmlTurnInto(&prompt_text_buf, allocator, "user", prompt, true)
+    else
+        prompt;
 
     if (opts.dump_tokens) {
         const tok_model = loaded.gguf_ctx.kvGetString("tokenizer.ggml.model") catch "";
@@ -672,8 +800,7 @@ fn runOnce(
     if (init_timer) |*t| summary.runner_init_ns = t.read();
 
     var pos: i32 = 0;
-    var last_logits: []f32 = &[_]f32{};
-    defer if (last_logits.len != 0) allocator.free(last_logits);
+    var last_logits: []const f32 = &[_]f32{};
 
     // Prefill: evaluate the prompt in chunks when possible to reduce TTFT.
     //
@@ -697,12 +824,7 @@ fn runOnce(
 
         // Try chunked prefill first when chunk_len > 1, falling back by halving.
         while (chunk_len > 1) {
-            if (last_logits.len != 0) {
-                allocator.free(last_logits);
-                last_logits = &[_]f32{};
-            }
-
-            const logits = runner.evalBatch(allocator, prompt_tokens[i_tok .. i_tok + chunk_len], pos) catch |err| {
+            const logits = runner.evalBatchScratch(allocator, prompt_tokens[i_tok .. i_tok + chunk_len], pos) catch |err| {
                 if (!prefill_warned) {
                     prefill_warned = true;
                     std.log.warn(
@@ -725,11 +847,7 @@ fn runOnce(
 
         // If chunk_len reached 1, fall back to token-by-token.
         if (chunk_len == 1) {
-            if (last_logits.len != 0) {
-                allocator.free(last_logits);
-                last_logits = &[_]f32{};
-            }
-            last_logits = try runner.evalToken(allocator, prompt_tokens[i_tok], pos);
+            last_logits = try runner.evalTokenScratch(allocator, prompt_tokens[i_tok], pos);
             pos += 1;
             i_tok += 1;
         }
@@ -749,7 +867,7 @@ fn runOnce(
             dumpTopTokens(allocator, tok, last_logits, 10) catch {};
         }
 
-        const next = try sampleFromLogits(allocator, last_logits, opts, rng);
+        const next = try sampleFromLogits(&runner.runtime_scratch, allocator, last_logits, opts, rng);
 
         if (opts.dump_tokens) {
             std.debug.print("[zillama] gen[{d}] token_id={d}\n", .{ step, next });
@@ -757,8 +875,7 @@ fn runOnce(
 
         if (tok.isStopToken(next)) break;
 
-        const chunk = try tok.decode(allocator, &[_]tokenizer_mod.TokenId{next});
-        defer allocator.free(chunk);
+        const chunk = try decodeTokensScratch(&runner.runtime_scratch, tok, allocator, &[_]tokenizer_mod.TokenId{next});
         try stdout.writeStreamingAll(io_compat.get(), chunk);
         summary.eval_tokens +|= 1;
 
@@ -766,9 +883,7 @@ fn runOnce(
             if (std.mem.indexOfScalar(u8, chunk, '\n') != null) break;
         }
 
-        allocator.free(last_logits);
-        last_logits = &[_]f32{};
-        last_logits = try runner.evalToken(allocator, next, pos);
+        last_logits = try runner.evalTokenScratch(allocator, next, pos);
         pos += 1;
     }
     if (eval_timer) |*t| summary.eval_ns = t.read();
@@ -784,7 +899,7 @@ const InteractiveSession = struct {
 
     runner: ModelRunner,
     pos: i32,
-    last_logits: ?[]f32,
+    last_logits: ?[]const f32,
     history_tokens: std.ArrayList(tokenizer_mod.TokenId),
 
     pub fn init(
@@ -807,15 +922,13 @@ const InteractiveSession = struct {
     }
 
     pub fn deinit(self: *InteractiveSession, allocator: std.mem.Allocator) void {
-        if (self.last_logits) |buf| allocator.free(buf);
         self.history_tokens.deinit(allocator);
         self.runner.deinit(allocator);
         self.* = undefined;
     }
 
     pub fn reset(self: *InteractiveSession, allocator: std.mem.Allocator) !void {
-        if (self.last_logits) |buf| {
-            allocator.free(buf);
+        if (self.last_logits != null) {
             self.last_logits = null;
         }
         self.history_tokens.clearRetainingCapacity();
@@ -824,8 +937,7 @@ const InteractiveSession = struct {
     }
 
     fn rebuildFromHistory(self: *InteractiveSession, allocator: std.mem.Allocator) !void {
-        if (self.last_logits) |buf| {
-            allocator.free(buf);
+        if (self.last_logits != null) {
             self.last_logits = null;
         }
 
@@ -843,6 +955,16 @@ const InteractiveSession = struct {
         const toks = try tok.encode(allocator, text);
         defer allocator.free(toks);
 
+        var reserve_tokens = toks.len;
+        if (self.pos == 0) {
+            if (tok.special.bos) |bos| {
+                if (toks.len == 0 or toks[0] != bos) {
+                    reserve_tokens += 1;
+                }
+            }
+        }
+        try self.history_tokens.ensureTotalCapacity(allocator, self.history_tokens.items.len + reserve_tokens);
+
         // Feed in chunks when possible (reduces TTFT). Fall back to smaller chunks / single-token
         // if batched prefill isn't supported by the current Vulkan pipeline set.
         const max_chunk: usize = @max(@as(usize, 1), prefill_max_tokens_opt);
@@ -851,11 +973,10 @@ const InteractiveSession = struct {
         if (self.pos == 0) {
             if (tok.special.bos) |bos| {
                 if (toks.len == 0 or toks[0] != bos) {
-                    if (self.last_logits) |buf| {
-                        allocator.free(buf);
+                    if (self.last_logits != null) {
                         self.last_logits = null;
                     }
-                    const logits = try self.runner.evalToken(allocator, bos, self.pos);
+                    const logits = try self.runner.evalTokenScratch(allocator, bos, self.pos);
                     self.last_logits = logits;
                     try self.history_tokens.append(allocator, bos);
                     self.pos += 1;
@@ -869,12 +990,11 @@ const InteractiveSession = struct {
             var chunk_len: usize = @min(max_chunk, remaining);
 
             while (chunk_len > 1) {
-                if (self.last_logits) |buf| {
-                    allocator.free(buf);
+                if (self.last_logits != null) {
                     self.last_logits = null;
                 }
 
-                const logits = self.runner.evalBatch(allocator, toks[i_tok .. i_tok + chunk_len], self.pos) catch |err| {
+                const logits = self.runner.evalBatchScratch(allocator, toks[i_tok .. i_tok + chunk_len], self.pos) catch |err| {
                     if (!prefill_warned) {
                         prefill_warned = true;
                         std.log.warn(
@@ -896,11 +1016,10 @@ const InteractiveSession = struct {
             }
 
             if (chunk_len == 1) {
-                if (self.last_logits) |buf| {
-                    allocator.free(buf);
+                if (self.last_logits != null) {
                     self.last_logits = null;
                 }
-                const logits = try self.runner.evalToken(allocator, toks[i_tok], self.pos);
+                const logits = try self.runner.evalTokenScratch(allocator, toks[i_tok], self.pos);
                 self.last_logits = logits;
                 try self.history_tokens.append(allocator, toks[i_tok]);
                 self.pos += 1;
@@ -919,6 +1038,7 @@ const InteractiveSession = struct {
         const stdout = std.Io.File.stdout();
         var cur_logits = self.last_logits orelse return;
         self.last_logits = null;
+        try self.history_tokens.ensureTotalCapacity(allocator, self.history_tokens.items.len + @as(usize, @intCast(opts.n_predict)));
 
         var step: u32 = 0;
         while (step < opts.n_predict) : (step += 1) {
@@ -926,23 +1046,20 @@ const InteractiveSession = struct {
                 dumpTopTokens(allocator, tok, cur_logits, 10) catch {};
             }
 
-            const next = try sampleFromLogits(allocator, cur_logits, opts, rng);
+            const next = try sampleFromLogits(&self.runner.runtime_scratch, allocator, cur_logits, opts, rng);
 
             if (tok.isStopToken(next)) {
-                allocator.free(cur_logits);
                 return;
             }
 
-            const chunk = try tok.decode(allocator, &[_]tokenizer_mod.TokenId{next});
-            defer allocator.free(chunk);
+            const chunk = try decodeTokensScratch(&self.runner.runtime_scratch, tok, allocator, &[_]tokenizer_mod.TokenId{next});
             try stdout.writeStreamingAll(io_compat.get(), chunk);
 
             if (!tok.hasStopTokens() and opts.interactive) {
                 if (std.mem.indexOfScalar(u8, chunk, '\n') != null) break;
             }
 
-            allocator.free(cur_logits);
-            cur_logits = try self.runner.evalToken(allocator, next, self.pos);
+            cur_logits = try self.runner.evalTokenScratch(allocator, next, self.pos);
             try self.history_tokens.append(allocator, next);
             self.pos += 1;
         }
@@ -1238,6 +1355,8 @@ const ModelRunner = struct {
     // Optional RS copy input buffer (I32 [n_rs]) for recurrent/hybrid models.
     rs_copy_buf: ?[]i32 = null,
 
+    runtime_scratch: RuntimeScratch = .{},
+
     // Cached backend handles.
     buf_ctx: *buffer_context.BufferContext,
     vk_backend: *backend_mod.VkBackendContext,
@@ -1302,6 +1421,7 @@ const ModelRunner = struct {
             if (rs_cache_ready) self.rs_cache.?.deinit(allocator);
             if (kv_cache_ready) self.kv_cache.deinit(allocator);
             if (graph_built) freeGraphBuffers(allocator, self.buf_ctx, &self.cgraph);
+            self.runtime_scratch.deinit(allocator);
 
             backend_mod.backendVkFree(allocator, self.vk_backend);
             self.loras.deinit();
@@ -1460,6 +1580,7 @@ const ModelRunner = struct {
             std.debug.print("[vk] buffers after freeGraphBuffers: {} ({} bytes)\n", .{ stats_after.buffer_count, stats_after.total_allocated });
         }
 
+        self.runtime_scratch.deinit(allocator);
         backend_mod.backendVkFree(allocator, self.vk_backend);
         self.loras.deinit();
         llama.llama_adapter_cvec_deinit(&self.cvec);
@@ -1489,16 +1610,9 @@ const ModelRunner = struct {
         if (tokens.len == 0) return;
 
         var replay_pos: i32 = 0;
-        var replay_logits: []f32 = &[_]f32{};
-        defer if (replay_logits.len != 0) allocator.free(replay_logits);
 
         for (tokens) |token| {
-            if (replay_logits.len != 0) {
-                allocator.free(replay_logits);
-                replay_logits = &[_]f32{};
-            }
-
-            replay_logits = try self.evalToken(allocator, token, replay_pos);
+            _ = try self.evalTokenScratch(allocator, token, replay_pos);
             replay_pos += 1;
         }
     }
@@ -1634,7 +1748,7 @@ const ModelRunner = struct {
         return variant;
     }
 
-    pub fn evalToken(self: *ModelRunner, allocator: std.mem.Allocator, token: tokenizer_mod.TokenId, pos: i32) ![]f32 {
+    fn evalTokenScratch(self: *ModelRunner, allocator: std.mem.Allocator, token: tokenizer_mod.TokenId, pos: i32) ![]const f32 {
         self.token_i32 = @intCast(token);
         self.pos_i32 = pos;
 
@@ -1843,7 +1957,7 @@ const ModelRunner = struct {
 
         const col: usize = n_tok - 1;
         var read_timer = if (log_times and !self.logged_first_decode_readback) (Timer.start() catch null) else null;
-        const logits = try readLogitsColumnF32(allocator, logits_t, self.buf_ctx, vocab, col);
+        const logits = try readLogitsColumnF32Scratch(&self.runtime_scratch, allocator, logits_t, self.buf_ctx, vocab, col);
         if (read_timer) |*t| {
             const ns = t.read();
             const ms: f64 = @as(f64, @floatFromInt(ns)) / 1_000_000.0;
@@ -1909,14 +2023,19 @@ const ModelRunner = struct {
         return logits;
     }
 
-    pub fn evalBatch(
+    pub fn evalToken(self: *ModelRunner, allocator: std.mem.Allocator, token: tokenizer_mod.TokenId, pos: i32) ![]f32 {
+        const logits = try self.evalTokenScratch(allocator, token, pos);
+        return allocator.dupe(f32, logits);
+    }
+
+    fn evalBatchScratch(
         self: *ModelRunner,
         allocator: std.mem.Allocator,
         tokens: []const tokenizer_mod.TokenId,
         start_pos: i32,
-    ) ![]f32 {
+    ) ![]const f32 {
         if (tokens.len == 0) return &[_]f32{};
-        if (tokens.len == 1) return self.evalToken(allocator, tokens[0], start_pos);
+        if (tokens.len == 1) return self.evalTokenScratch(allocator, tokens[0], start_pos);
 
         const variant = try self.getOrBuildPrefillVariant(allocator, tokens.len);
 
@@ -2123,7 +2242,7 @@ const ModelRunner = struct {
         }
 
         var read_timer = if (log_times and start_pos == 0) (Timer.start() catch null) else null;
-        const logits = try readLogitsColumnF32(allocator, logits_t, self.buf_ctx, vocab, last_col);
+        const logits = try readLogitsColumnF32Scratch(&self.runtime_scratch, allocator, logits_t, self.buf_ctx, vocab, last_col);
         if (read_timer) |*t| {
             const ns = t.read();
             const ms: f64 = @as(f64, @floatFromInt(ns)) / 1_000_000.0;
@@ -2143,6 +2262,16 @@ const ModelRunner = struct {
         self.kv_cache.n_layer = saved_n_layer;
 
         return logits;
+    }
+
+    pub fn evalBatch(
+        self: *ModelRunner,
+        allocator: std.mem.Allocator,
+        tokens: []const tokenizer_mod.TokenId,
+        start_pos: i32,
+    ) ![]f32 {
+        const logits = try self.evalBatchScratch(allocator, tokens, start_pos);
+        return allocator.dupe(f32, logits);
     }
 };
 
@@ -2380,28 +2509,30 @@ fn kvU32Any(ctx: *const @import("gguf.zig").Context, keys: []const []const u8) !
 }
 
 fn allocateGraphBuffers(allocator: std.mem.Allocator, buf_ctx: *buffer_context.BufferContext, cgraph: *const ggml.ggml_cgraph) !void {
-    var seen = std.AutoHashMap(*ggml.ggml_tensor_struct, void).init(allocator);
-    defer seen.deinit();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+
+    var seen = std.AutoHashMap(*ggml.ggml_tensor_struct, void).init(scratch);
 
     var to_upload = std.ArrayList(*ggml.ggml_tensor_struct).empty;
-    defer to_upload.deinit(allocator);
 
     const n_leafs: usize = @intCast(cgraph.graph.n_leafs);
     const n_nodes: usize = @intCast(cgraph.graph.n_nodes);
 
     for (cgraph.graph.leafs[0..n_leafs]) |t| {
         if ((try seen.getOrPut(t)).found_existing) continue;
-        try allocOne(allocator, buf_ctx, &to_upload, t);
+        try allocOne(scratch, buf_ctx, &to_upload, t);
     }
 
     for (cgraph.graph.nodes[0..n_nodes]) |t| {
         if ((try seen.getOrPut(t)).found_existing) continue;
-        try allocOne(allocator, buf_ctx, &to_upload, t);
+        try allocOne(scratch, buf_ctx, &to_upload, t);
 
         for (t.src) |maybe_src| {
             if (maybe_src) |src_t| {
                 if ((try seen.getOrPut(src_t)).found_existing) continue;
-                try allocOne(allocator, buf_ctx, &to_upload, src_t);
+                try allocOne(scratch, buf_ctx, &to_upload, src_t);
             }
         }
     }
@@ -2482,8 +2613,7 @@ fn readLogitsColumnF32(
     return readColumnF16OrF32AsF32(allocator, tensor, buf_ctx, vocab, col);
 }
 
-fn sampleFromLogits(allocator: std.mem.Allocator, logits: []const f32, opts: CliOptions, rng: std.Random) !tokenizer_mod.TokenId {
-    _ = allocator;
+fn sampleFromLogits(scratch: *RuntimeScratch, allocator: std.mem.Allocator, logits: []const f32, opts: CliOptions, rng: std.Random) !tokenizer_mod.TokenId {
 
     // Greedy fallback if temperature is effectively 0.
     if (opts.temp <= 0.00001 or opts.top_k <= 1) {
@@ -2541,8 +2671,7 @@ fn sampleFromLogits(allocator: std.mem.Allocator, logits: []const f32, opts: Cli
 
     // Top-k selection
     const k: usize = @min(@as(usize, @intCast(opts.top_k)), logits.len);
-    var idxs = try std.heap.page_allocator.alloc(usize, logits.len);
-    defer std.heap.page_allocator.free(idxs);
+    const idxs = try scratch.ensureSampleIdxs(allocator, logits.len);
     for (idxs, 0..) |*dst, i| dst.* = i;
 
     // Partial sort (heap) to get top-k by logit.
@@ -2558,8 +2687,7 @@ fn sampleFromLogits(allocator: std.mem.Allocator, logits: []const f32, opts: Cli
     const top = idxs[0..k];
 
     // Softmax over top-k with temperature.
-    var probs = try std.heap.page_allocator.alloc(f32, k);
-    defer std.heap.page_allocator.free(probs);
+    const probs = try scratch.ensureSampleProbs(allocator, k);
 
     var maxlog: f32 = -std.math.inf(f32);
     for (top, 0..) |id, i| {

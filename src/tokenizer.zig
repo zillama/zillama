@@ -50,6 +50,10 @@ pub const Tokenizer = struct {
         return self.inner.encode(allocator, text);
     }
 
+    pub fn decodeAppend(self: *const Tokenizer, allocator: std.mem.Allocator, out: *std.ArrayList(u8), tokens: []const TokenId) !void {
+        return self.inner.decodeAppend(allocator, out, tokens);
+    }
+
     pub fn decode(self: *const Tokenizer, allocator: std.mem.Allocator, tokens: []const TokenId) ![]u8 {
         return self.inner.decode(allocator, tokens);
     }

@@ -391,21 +391,18 @@ pub const Tokenizer = struct {
 
     fn encodeBytesFallback(self: *const Tokenizer, out: *std.ArrayList(TokenId), allocator: std.mem.Allocator, piece: []const u8) !void {
         var tmp = std.ArrayList(u8).empty;
-        defer tmp.deinit(self.allocator);
+        defer tmp.deinit(allocator);
 
         for (piece) |b| {
             tmp.clearRetainingCapacity();
-            try codepointToUtf8(self.allocator, self.byte_encoder[b], &tmp);
+            try codepointToUtf8(allocator, self.byte_encoder[b], &tmp);
             const s = tmp.items;
             const id = self.token_to_id.get(s) orelse return Error.TokenNotFound;
             try out.append(allocator, @intCast(id));
         }
     }
 
-    pub fn decode(self: *const Tokenizer, allocator: std.mem.Allocator, tokens: []const TokenId) ![]u8 {
-        var out = std.ArrayList(u8).empty;
-        errdefer out.deinit(allocator);
-
+    pub fn decodeAppend(self: *const Tokenizer, allocator: std.mem.Allocator, out: *std.ArrayList(u8), tokens: []const TokenId) !void {
         for (tokens) |tid| {
             if (tid == INVALID_TOKEN) continue;
             const idx: usize = tid;
@@ -414,11 +411,18 @@ pub const Tokenizer = struct {
             // Most GPT-2 vocab tokens are stored using the byte->unicode trick and
             // must be converted back to bytes. Some GGUF vocabs also include literal
             // UTF-8 tokens (e.g., Qwen3 markers with U+FF5C). Treat those as literal.
-            unicodeUtf8ToBytes(allocator, tok, &self.byte_decoder, &out) catch |err| switch (err) {
+            unicodeUtf8ToBytes(allocator, tok, &self.byte_decoder, out) catch |err| switch (err) {
                 Error.TokenNotFound => try out.appendSlice(allocator, tok),
                 else => return err,
             };
         }
+    }
+
+    pub fn decode(self: *const Tokenizer, allocator: std.mem.Allocator, tokens: []const TokenId) ![]u8 {
+        var out = std.ArrayList(u8).empty;
+        errdefer out.deinit(allocator);
+
+        try self.decodeAppend(allocator, &out, tokens);
 
         return out.toOwnedSlice(allocator);
     }
@@ -470,20 +474,23 @@ fn buildByteUnicodeMaps(encoder: *[256]u21, decoder: *std.AutoHashMap(u21, u8)) 
     // Ported from the well-known GPT-2 `bytes_to_unicode()` approach.
     // This avoids hardcoding a 256-entry table.
 
-    const gpa = std.heap.page_allocator;
+    var scratch_buf: [4096]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&scratch_buf);
+    const scratch = fba.allocator();
+
     var bs = std.ArrayList(u16).empty;
-    defer bs.deinit(gpa);
-    try bs.ensureTotalCapacity(gpa, 256);
+    defer bs.deinit(scratch);
+    try bs.ensureTotalCapacity(scratch, 256);
 
     // bytes that map to themselves as unicode codepoints
-    for (33..127) |b| try bs.append(gpa, @intCast(b));
-    for (161..173) |b| try bs.append(gpa, @intCast(b));
-    for (174..256) |b| try bs.append(gpa, @intCast(b));
+    for (33..127) |b| try bs.append(scratch, @intCast(b));
+    for (161..173) |b| try bs.append(scratch, @intCast(b));
+    for (174..256) |b| try bs.append(scratch, @intCast(b));
 
     var cs = std.ArrayList(u21).empty;
-    defer cs.deinit(gpa);
-    try cs.ensureTotalCapacity(gpa, bs.items.len);
-    for (bs.items) |b| try cs.append(gpa, @intCast(b));
+    defer cs.deinit(scratch);
+    try cs.ensureTotalCapacity(scratch, bs.items.len);
+    for (bs.items) |b| try cs.append(scratch, @intCast(b));
 
     var n: u21 = 0;
     var b: u16 = 0;
@@ -496,8 +503,8 @@ fn buildByteUnicodeMaps(encoder: *[256]u21, decoder: *std.AutoHashMap(u21, u8)) 
             }
         }
         if (!found) {
-            try bs.append(gpa, b);
-            try cs.append(gpa, 256 + n);
+            try bs.append(scratch, b);
+            try cs.append(scratch, 256 + n);
             n += 1;
         }
     }

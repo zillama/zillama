@@ -371,7 +371,7 @@ pub const Context = struct {
             _ = i;
             const key = try readString(self.map, &cur);
             const ty_i32 = try readIntLittle(i32, self.map, &cur);
-            const ty: gguf_type = @enumFromInt(@as(u32, @bitCast(ty_i32)));
+            const ty: gguf_type = @fromBackingInt(@intCast(@as(u32, @bitCast(ty_i32))));
 
             var arr_type: ?gguf_type = null;
             var arr_len: u64 = 0;
@@ -379,7 +379,7 @@ pub const Context = struct {
 
             if (ty == .ARRAY) {
                 const elem_i32 = try readIntLittle(i32, self.map, &cur);
-                arr_type = @enumFromInt(@as(u32, @bitCast(elem_i32)));
+                arr_type = @fromBackingInt(@intCast(@as(u32, @bitCast(elem_i32))));
                 arr_len = try readIntLittle(u64, self.map, &cur);
 
                 const start = cur;
@@ -420,7 +420,7 @@ pub const Context = struct {
             }
 
             const ggml_ty_i32 = try readIntLittle(i32, self.map, &cur);
-            const ggml_ty: ggml.ggml_type = @enumFromInt(@as(u32, @bitCast(ggml_ty_i32)));
+            const ggml_ty: ggml.ggml_type = @fromBackingInt(@intCast(@as(u32, @bitCast(ggml_ty_i32))));
 
             const data_off = try readIntLittle(u64, self.map, &cur);
 
@@ -553,14 +553,14 @@ test "gguf: parse minimal file" {
     try appendInt(i64, allocator, &bytes, 1); // n_kv
 
     try appendString(allocator, &bytes, "general.alignment");
-    try appendInt(i32, allocator, &bytes, @intFromEnum(gguf_type.UINT32));
+    try appendInt(i32, allocator, &bytes, @backingInt(gguf_type.UINT32));
     try appendInt(u32, allocator, &bytes, 32);
 
     // one tensor: name="t", dims=[32], type=Q4_0, data_offset=0
     try appendString(allocator, &bytes, "t");
     try appendInt(u32, allocator, &bytes, 1); // n_dims
     try appendInt(i64, allocator, &bytes, 32);
-    try appendInt(i32, allocator, &bytes, @intFromEnum(ggml.ggml_type.Q4_0));
+    try appendInt(i32, allocator, &bytes, @backingInt(ggml.ggml_type.Q4_0));
     try appendInt(u64, allocator, &bytes, 0); // data_offset within blob
 
     // pad to 32
@@ -568,7 +568,7 @@ test "gguf: parse minimal file" {
 
     // data blob: Q4_0 of 32 elements is exactly one block.
     // sizeof(block_q4_0) = sizeof(half) + 16 = 18
-    const payload = [_]u8{0xAB} ** 18;
+    const payload: [18]u8 = @splat(0xAB);
     try bytes.appendSlice(allocator, &payload);
 
     try f.writeStreamingAll(std.testing.io, bytes.items);

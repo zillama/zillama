@@ -16,14 +16,24 @@ fn argSlice(arg: [:0]const u8) []const u8 {
 }
 
 fn setEnvBestEffort(allocator: std.mem.Allocator, name: []const u8, value: []const u8) void {
-    const name_z = allocator.dupeZ(u8, name) catch return;
+    const name_z = allocator.dupeSentinel(u8, name, 0) catch return;
     defer allocator.free(name_z);
 
-    const value_z = allocator.dupeZ(u8, value) catch return;
+    const value_z = allocator.dupeSentinel(u8, value, 0) catch return;
     defer allocator.free(value_z);
 
     _ = setenv(name_z.ptr, value_z.ptr, 1);
 }
+
+const OwnedArgs = struct {
+    arena: std.heap.ArenaAllocator,
+    args: []const [:0]const u8,
+
+    fn deinit(self: *OwnedArgs) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
 
 pub fn main(init: std.process.Init) !void {
     // Initialize allocator
@@ -37,8 +47,9 @@ pub fn main(init: std.process.Init) !void {
     defer ggml.backends.vulkan.buffer_context.deinitGlobalContext(allocator);
 
     // Lightweight CLI parsing (kept intentionally minimal).
-    const args = try collectArgs(allocator, init.minimal.args);
-    defer freeArgs(allocator, args);
+    var owned_args = try collectArgs(allocator, init.minimal.args);
+    defer owned_args.deinit();
+    const args = owned_args.args;
 
     if (args.len >= 2 and (std.mem.eql(u8, argSlice(args[1]), "--help") or std.mem.eql(u8, argSlice(args[1]), "-h"))) {
         printHelp(argSlice(args[0]));
@@ -170,7 +181,7 @@ pub fn main(init: std.process.Init) !void {
 
     // Test context fields
     std.debug.print("  ✓ Context fields initialized:\n", .{});
-    std.debug.print("    - sequences: {}\n", .{vk_ctx.seqs.capacity});
+    std.debug.print("    - sequences: {}\n", .{vk_ctx.submission_count});
     std.debug.print("    - in_memcpys: {}\n", .{vk_ctx.in_memcpys.capacity});
     std.debug.print("    - out_memcpys: {}\n", .{vk_ctx.out_memcpys.capacity});
     std.debug.print("    - memsets: {}\n", .{vk_ctx.memsets.capacity});
@@ -215,7 +226,7 @@ pub fn main(init: std.process.Init) !void {
         });
     }
     std.debug.print("  ✓ Submission structure test passed\n", .{});
-    std.debug.print("  ✓ Context sequences capacity: {}\n", .{vk_ctx.seqs.capacity});
+    std.debug.print("  ✓ Context submission count: {}\n", .{vk_ctx.submission_count});
 
     // Test garbage collector
     std.debug.print("\n[6] Testing garbage collector pools...\n", .{});
@@ -236,26 +247,25 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("\nNext step: Command buffer recording (Phase 3)\n", .{});
 }
 
-fn collectArgs(allocator: std.mem.Allocator, process_args: std.process.Args) ![][:0]const u8 {
+fn collectArgs(allocator: std.mem.Allocator, process_args: std.process.Args) !OwnedArgs {
     var iter = try std.process.Args.Iterator.initAllocator(process_args, allocator);
     defer iter.deinit();
 
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const arena_allocator = arena.allocator();
+
     var args: std.ArrayList([:0]const u8) = .empty;
-    errdefer {
-        for (args.items) |arg| allocator.free(arg);
-        args.deinit(allocator);
-    }
+    errdefer args.deinit(arena_allocator);
 
     while (iter.next()) |arg| {
-        try args.append(allocator, try allocator.dupeZ(u8, arg));
+        try args.append(arena_allocator, try arena_allocator.dupeSentinel(u8, arg, 0));
     }
 
-    return try args.toOwnedSlice(allocator);
-}
-
-fn freeArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) void {
-    for (args) |arg| allocator.free(arg);
-    allocator.free(args);
+    return .{
+        .arena = arena,
+        .args = try args.toOwnedSlice(arena_allocator),
+    };
 }
 
 fn printHelp(exe: []const u8) void {
