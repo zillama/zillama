@@ -1,6 +1,3 @@
-// Ported from vendor/llama.cpp/src/models/mamba.cpp: `llm_build_mamba`
-// and vendor/llama.cpp/src/models/graph-context-mamba.cpp: `build_mamba_layer`, `build_mamba2_layer`
-//
 // Notes:
 // - Mamba is a State Space Model (SSM) architecture with recurrent state.
 // - Uses convolution + selective scan (ssm_conv, ssm_scan) instead of attention.
@@ -30,7 +27,6 @@ pub const BuildError = error{ InvalidArgument, InitFailed, MissingTensor, Missin
 
 /// Build a single Mamba (v1) layer.
 ///
-/// Ported from vendor/llama.cpp/src/models/graph-context-mamba.cpp: `build_mamba_layer`
 fn build_mamba_layer(
     base: *llm_graph_context,
     rs_cache: *const RecurrentCache,
@@ -97,7 +93,7 @@ fn build_mamba_layer(
     {
         // Concat conv state and transposed x: {d_conv - 1 + n_seq_tokens, d_inner, n_seqs}
         const x_t = ggml.ggml_transpose(ctx0, x);
-        const conv_x = ctx0.concat(conv_3d, x_t, 0) catch return BuildError.InitFailed;
+        const conv_x = try ctx0.concat(conv_3d, x_t, 0);
         base.cb(conv_x, "conv_x", il);
 
         // Copy last (d_conv - 1) columns back into state cache
@@ -117,11 +113,14 @@ fn build_mamba_layer(
             (d_conv - 1) * d_inner * n_seqs,
             @as(usize, kv_head) * @as(usize, @intCast((d_conv - 1) * d_inner)) * conv_states_all.*.type_.type_size(),
         );
-        base.gf.build_forward_expand(ggml.ggml_cpy(ctx0, last_conv, conv_dst)) catch return BuildError.InitFailed;
+        base.gf.build_forward_expand(ggml.ggml_cpy(ctx0, last_conv, conv_dst)) catch |err| {
+            std.log.warn("mamba conv build_forward_expand failed (layer {}): {}", .{ il, err });
+            return BuildError.InitFailed;
+        };
 
         // 1D convolution
         const conv1d = layer.ssm_conv1d orelse return BuildError.MissingTensor;
-        x_conv = ctx0.ssm_conv(conv_x, conv1d) catch return BuildError.InitFailed;
+        x_conv = try ctx0.ssm_conv(conv_x, conv1d);
         base.cb(x_conv, "x_ssm_conv", il);
 
         // Add bias
@@ -220,7 +219,7 @@ fn build_mamba_layer(
         base.cb(ssm_reshaped, "ssm_state", il);
 
         // SSM scan
-        const y_ssm = ctx0.ssm_scan(ssm_reshaped, x_4d, dt, A, B, C, inp_rs.s_copy_main.?) catch return BuildError.InitFailed;
+        const y_ssm = try ctx0.ssm_scan(ssm_reshaped, x_4d, dt, A, B, C, inp_rs.s_copy_main.?);
         base.cb(y_ssm, "y_ssm", il);
 
         // Store last states back to cache
@@ -236,7 +235,10 @@ fn build_mamba_layer(
             d_state * d_inner * n_seqs,
             @as(usize, kv_head) * @as(usize, @intCast(d_state * d_inner)) * ssm_states_all.*.type_.type_size(),
         );
-        base.gf.build_forward_expand(ggml.ggml_cpy(ctx0, state_out, ssm_dst)) catch return BuildError.InitFailed;
+        base.gf.build_forward_expand(ggml.ggml_cpy(ctx0, state_out, ssm_dst)) catch |err| {
+            std.log.warn("mamba ssm build_forward_expand failed (layer {}): {}", .{ il, err });
+            return BuildError.InitFailed;
+        };
 
         // Extract output y: {d_inner, n_seq_tokens, n_seqs}
         var y = ggml.ggml_view_3d(ctx0, y_ssm, d_inner, n_seq_tokens, n_seqs, x_4d.*.strides[2], x_4d.*.strides[3], 0);
@@ -266,7 +268,6 @@ fn build_mamba_layer(
 
 /// Build a single Mamba2 layer.
 ///
-/// Ported from vendor/llama.cpp/src/models/graph-context-mamba.cpp: `build_mamba2_layer`
 fn build_mamba2_layer(
     base: *llm_graph_context,
     rs_cache: *const RecurrentCache,
@@ -364,7 +365,7 @@ fn build_mamba2_layer(
     {
         // Concat conv state and transposed xBC
         const xBC_t = ggml.ggml_transpose(ctx0, xBC);
-        const conv_x = ctx0.concat(conv_3d, xBC_t, 0) catch return BuildError.InitFailed;
+        const conv_x = try ctx0.concat(conv_3d, xBC_t, 0);
         base.cb(conv_x, "conv_x", il);
 
         // Copy last (d_conv - 1) columns back into state cache
@@ -384,11 +385,14 @@ fn build_mamba2_layer(
             (d_conv - 1) * conv_channels * n_seqs,
             @as(usize, kv_head) * @as(usize, @intCast((d_conv - 1) * conv_channels)) * conv_states_all.*.type_.type_size(),
         );
-        base.gf.build_forward_expand(ggml.ggml_cpy(ctx0, last_conv, conv_dst)) catch return BuildError.InitFailed;
+        base.gf.build_forward_expand(ggml.ggml_cpy(ctx0, last_conv, conv_dst)) catch |err| {
+            std.log.warn("mamba conv build_forward_expand failed (layer {}): {}", .{ il, err });
+            return BuildError.InitFailed;
+        };
 
         // 1D convolution
         const conv1d = layer.ssm_conv1d orelse return BuildError.MissingTensor;
-        xBC = ctx0.ssm_conv(conv_x, conv1d) catch return BuildError.InitFailed;
+        xBC = try ctx0.ssm_conv(conv_x, conv1d);
         base.cb(xBC, "xBC_ssm_conv", il);
 
         // Add bias
@@ -473,7 +477,7 @@ fn build_mamba2_layer(
         base.cb(ssm_reshaped, "ssm_state", il);
 
         // SSM scan
-        const y_ssm = ctx0.ssm_scan(ssm_reshaped, x, dt, A, B, C, inp_rs.s_copy_main.?) catch return BuildError.InitFailed;
+        const y_ssm = try ctx0.ssm_scan(ssm_reshaped, x, dt, A, B, C, inp_rs.s_copy_main.?);
         base.cb(y_ssm, "y_ssm", il);
 
         // Store last states back to cache
@@ -489,7 +493,10 @@ fn build_mamba2_layer(
             d_state * d_inner * n_seqs,
             @as(usize, kv_head) * @as(usize, @intCast(d_state * d_inner)) * ssm_states_all.*.type_.type_size(),
         );
-        base.gf.build_forward_expand(ggml.ggml_cpy(ctx0, state_out, ssm_dst)) catch return BuildError.InitFailed;
+        base.gf.build_forward_expand(ggml.ggml_cpy(ctx0, state_out, ssm_dst)) catch |err| {
+            std.log.warn("mamba ssm build_forward_expand failed (layer {}): {}", .{ il, err });
+            return BuildError.InitFailed;
+        };
 
         // Extract output y: {head_dim, n_head, n_seq_tokens, n_seqs}
         var y = ggml.ggml_view_4d(
@@ -627,7 +634,10 @@ fn build_mamba_common(base: *llm_graph_context, model: *llama_model_repr, is_mam
     base.cb(cur, "result_output", -1);
     base.res.*.t_logits = cur;
 
-    base.gf.build_forward_expand(cur) catch return BuildError.InitFailed;
+    base.gf.build_forward_expand(cur) catch |err| {
+        std.log.warn("mamba logits build_forward_expand failed: {}", .{err});
+        return BuildError.InitFailed;
+    };
 }
 
 pub const llm_build_mamba = struct {

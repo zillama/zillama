@@ -1,4 +1,3 @@
-// Ported from vendor/llama.cpp/src/models/gemma3.cpp:
 // Refactor: moved Gemma3 builders from `src/models/gemma3.zig` -> `src/models/arch/transformer/gemma3.zig`
 // Reason: group graph builders by architecture type (transformer/moe/ssm).
 // Diff: updated import paths only.
@@ -270,7 +269,10 @@ fn build_gemma3_common(base: *llm_graph_context, model: *llama_model_repr, compt
     base.cb(cur, "result_output", -1);
     base.res.*.t_logits = cur;
 
-    base.gf.build_forward_expand(cur) catch return BuildError.InitFailed;
+    base.gf.build_forward_expand(cur) catch |err| {
+        std.log.warn("gemma3 build_forward_expand failed: {}", .{err});
+        return BuildError.InitFailed;
+    };
 }
 
 pub const llm_build_gemma3 = struct {

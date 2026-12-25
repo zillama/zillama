@@ -1,4 +1,3 @@
-// Ported from vendor/llama.cpp/src/models/gpt2.cpp: `llm_build_gpt2`
 // Refactor: moved `llm_build_gpt2` from `src/models/gpt2.zig` -> `src/models/arch/legacy/transformer/gpt2.zig`
 // Reason: keep older/less common architectures grouped under legacy while preserving full support.
 // Diff: moved file + updated import paths only.
@@ -17,7 +16,6 @@ const llm_graph_params = llama.llm_graph_params;
 const llm_graph_result = llama.llm_graph_result;
 
 /// GPT-2 model builder struct.
-/// Ported from vendor/llama.cpp/src/models/gpt2.cpp: `llm_build_gpt2`
 pub const llm_build_gpt2 = struct {
     base: llm_graph_context,
 
@@ -121,7 +119,10 @@ pub const llm_build_gpt2 = struct {
                     @as(usize, @intCast(n_embd_head)) * @sizeOf(f32),
                     cur.*.strides[1],
                     0,
-                ) catch return error.InitFailed;
+                ) catch |err| {
+                    std.log.warn("gpt2 Qcur view_3d failed (layer {}): {}", .{ il_int, err });
+                    return error.InitFailed;
+                };
                 self.base.cb(Qcur, "Qcur", il_int);
 
                 // K: [n_embd_head, n_head_kv, n_tokens]
@@ -133,7 +134,10 @@ pub const llm_build_gpt2 = struct {
                     @as(usize, @intCast(n_embd_head)) * @sizeOf(f32),
                     cur.*.strides[1],
                     @as(usize, @intCast(self.base.n_embd)) * @sizeOf(f32),
-                ) catch return error.InitFailed;
+                ) catch |err| {
+                    std.log.warn("gpt2 Kcur view_3d failed (layer {}): {}", .{ il_int, err });
+                    return error.InitFailed;
+                };
                 self.base.cb(Kcur, "Kcur", il_int);
 
                 // V: [n_embd_head, n_head_kv, n_tokens]
@@ -145,7 +149,10 @@ pub const llm_build_gpt2 = struct {
                     @as(usize, @intCast(n_embd_head)) * @sizeOf(f32),
                     cur.*.strides[1],
                     @as(usize, @intCast(self.base.n_embd + n_embd_gqa)) * @sizeOf(f32),
-                ) catch return error.InitFailed;
+                ) catch |err| {
+                    std.log.warn("gpt2 Vcur view_3d failed (layer {}): {}", .{ il_int, err });
+                    return error.InitFailed;
+                };
                 self.base.cb(Vcur, "Vcur", il_int);
 
                 // Build attention

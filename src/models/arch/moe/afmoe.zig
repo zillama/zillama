@@ -1,4 +1,3 @@
-// Ported from vendor/llama.cpp/src/models/afmoe.cpp: `llm_build_afmoe`
 // Refactor: moved `llm_build_afmoe` from `src/models/afmoe.zig` -> `src/models/arch/moe/afmoe.zig`
 // Reason: group graph builders by architecture type (transformer/moe/ssm).
 // Diff: updated import paths only.
@@ -19,7 +18,6 @@ const llm_graph_context = llama.llm_graph_context;
 const llm_graph_params = llama.llm_graph_params;
 
 /// AF-MoE model builder struct.
-/// Ported from vendor/llama.cpp/src/models/afmoe.cpp: `llm_build_afmoe`
 pub const llm_build_afmoe = struct {
     base: llm_graph_context,
 

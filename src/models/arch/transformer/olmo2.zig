@@ -1,5 +1,3 @@
-// Ported from vendor/llama.cpp/src/models/olmo2.cpp: `llm_build_olmo2<false>` / `llm_build_olmo2<true>`
-//
 // Notes:
 // - Vendor selects ISWA variant when `hparams.swa_type != LLAMA_SWA_TYPE_NONE`.
 // - Per-layer SWA (`hparams.is_swa(il)`) switches RoPE scaling parameters.
@@ -261,7 +259,10 @@ fn build_olmo2_common(base: *llm_graph_context, model: *llama_model_repr, compti
     base.cb(cur, "result_output", -1);
     base.res.*.t_logits = cur;
 
-    base.gf.build_forward_expand(cur) catch return BuildError.InitFailed;
+    base.gf.build_forward_expand(cur) catch |err| {
+        std.log.warn("olmo2 build_forward_expand failed: {}", .{err});
+        return BuildError.InitFailed;
+    };
 }
 
 pub const llm_build_olmo2 = struct {

@@ -13,10 +13,8 @@ pub const Error = error{
     InvalidTensorOffset,
 };
 
-/// Ported from vendor/llama.cpp/ggml/include/gguf.h: `#define GGUF_VERSION 3`
 pub const GGUF_VERSION: u32 = 3;
 
-/// Ported from vendor/llama.cpp/ggml/include/gguf.h: `enum gguf_type`
 pub const gguf_type = enum(i32) {
     UINT8 = 0,
     INT8 = 1,
@@ -57,8 +55,6 @@ pub const Kv = struct {
 };
 
 /// Minimal mmap-backed GGUF reader.
-///
-/// Ported from vendor/llama.cpp/ggml/include/gguf.h: GGUF binary layout comments.
 ///
 /// Ownership/Lifetime:
 /// - `kv[*].key`, `tensor[*].name`, and all returned slices point into the
@@ -169,7 +165,6 @@ pub const Context = struct {
 
     /// Compute the byte size of a tensor's data payload in the GGUF data blob.
     ///
-    /// Ported from vendor/llama.cpp/ggml/src/gguf.cpp: `ggml_type_size`, `ggml_blck_size`, and `ggml_nbytes` usage.
     pub fn tensorNBytes(self: *const Context, idx: usize) !usize {
         return tensorInfoNBytes(self.tensors[idx]);
     }
@@ -217,7 +212,6 @@ pub const Context = struct {
     }
 
     /// Scalar decoding follows GGUF's little-endian payload encoding.
-    /// Ported from vendor/llama.cpp/ggml/include/gguf.h: scalar value payload layout per `enum gguf_type`.
     pub fn kvGetI32(self: *const Context, key: []const u8) !i32 {
         const idx = self.findKey(key) orelse return error.KeyNotFound;
         const item = self.kv[idx];
@@ -226,7 +220,6 @@ pub const Context = struct {
         return std.mem.readInt(i32, item.raw[0..4], .little);
     }
 
-    /// Ported from vendor/llama.cpp/ggml/include/gguf.h: scalar value payload layout per `enum gguf_type`.
     pub fn kvGetU64(self: *const Context, key: []const u8) !u64 {
         const idx = self.findKey(key) orelse return error.KeyNotFound;
         const item = self.kv[idx];
@@ -235,7 +228,6 @@ pub const Context = struct {
         return std.mem.readInt(u64, item.raw[0..8], .little);
     }
 
-    /// Ported from vendor/llama.cpp/ggml/include/gguf.h: scalar value payload layout per `enum gguf_type`.
     pub fn kvGetI64(self: *const Context, key: []const u8) !i64 {
         const idx = self.findKey(key) orelse return error.KeyNotFound;
         const item = self.kv[idx];
@@ -244,7 +236,6 @@ pub const Context = struct {
         return std.mem.readInt(i64, item.raw[0..8], .little);
     }
 
-    /// Ported from vendor/llama.cpp/ggml/include/gguf.h: scalar value payload layout per `enum gguf_type`.
     pub fn kvGetBool(self: *const Context, key: []const u8) !bool {
         const idx = self.findKey(key) orelse return error.KeyNotFound;
         const item = self.kv[idx];
@@ -253,7 +244,6 @@ pub const Context = struct {
         return item.raw[0] != 0;
     }
 
-    /// Ported from vendor/llama.cpp/ggml/include/gguf.h: scalar value payload layout per `enum gguf_type`.
     pub fn kvGetF32(self: *const Context, key: []const u8) !f32 {
         const idx = self.findKey(key) orelse return error.KeyNotFound;
         const item = self.kv[idx];
@@ -263,7 +253,6 @@ pub const Context = struct {
         return @bitCast(bits);
     }
 
-    /// Ported from vendor/llama.cpp/ggml/include/gguf.h: scalar value payload layout per `enum gguf_type`.
     pub fn kvGetF64(self: *const Context, key: []const u8) !f64 {
         const idx = self.findKey(key) orelse return error.KeyNotFound;
         const item = self.kv[idx];
@@ -273,7 +262,6 @@ pub const Context = struct {
         return @bitCast(bits);
     }
 
-    /// Ported from vendor/llama.cpp/ggml/include/gguf.h: `gguf_get_val_str` style KV access.
     pub fn kvGetString(self: *const Context, key: []const u8) ![]const u8 {
         const idx = self.findKey(key) orelse return error.KeyNotFound;
         const item = self.kv[idx];
@@ -281,8 +269,6 @@ pub const Context = struct {
         return item.raw;
     }
 
-    /// Ported from vendor/llama.cpp/ggml/include/gguf.h: array KV payload layout
-    /// (`GGUF_TYPE_ARRAY` header + element payload).
     pub fn kvGetArrayInfo(self: *const Context, key: []const u8) !struct { elem: gguf_type, len: u64, raw: []const u8 } {
         const idx = self.findKey(key) orelse return error.KeyNotFound;
         const item = self.kv[idx];
@@ -291,7 +277,6 @@ pub const Context = struct {
         return .{ .elem = elem, .len = item.arr_len, .raw = item.raw };
     }
 
-    /// Ported from vendor/llama.cpp/ggml/include/gguf.h: ARRAY(STRING) decoding.
     /// Decode an ARRAY(STRING) into a slice of string slices.
     ///
     /// Ownership/Lifetime:
@@ -327,7 +312,6 @@ pub const Context = struct {
         return out;
     }
 
-    /// Ported from vendor/llama.cpp/ggml/include/gguf.h: ARRAY(FLOAT32) decoding.
     /// Decode an ARRAY(FLOAT32) into an owned slice of f32.
     pub fn kvGetArrayF32Alloc(self: *const Context, allocator: std.mem.Allocator, key: []const u8) ![]f32 {
         const info = try self.kvGetArrayInfo(key);

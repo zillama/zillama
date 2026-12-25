@@ -1,4 +1,3 @@
-// Ported from vendor/llama.cpp/src/models/qwen2.cpp: `llm_build_qwen2`
 // Refactor: moved `llm_build_qwen2` from `src/models/qwen2.zig` -> `src/models/arch/transformer/qwen2.zig`
 // Reason: group graph builders by architecture type (transformer/moe/ssm).
 // Diff: updated import paths only.
@@ -201,7 +200,10 @@ fn build_qwen2_common(base: *llm_graph_context, model: *llama_model_repr) BuildE
     base.cb(cur, "result_output", -1);
     base.res.*.t_logits = cur;
 
-    base.gf.build_forward_expand(cur) catch return BuildError.InitFailed;
+    base.gf.build_forward_expand(cur) catch |err| {
+        std.log.warn("qwen2 build_forward_expand failed: {}", .{err});
+        return BuildError.InitFailed;
+    };
 }
 
 pub const llm_build_qwen2 = struct {

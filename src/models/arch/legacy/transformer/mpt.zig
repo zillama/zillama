@@ -1,4 +1,3 @@
-// Ported from vendor/llama.cpp/src/models/mpt.cpp: `llm_build_mpt`
 // Refactor: moved `llm_build_mpt` from `src/models/mpt.zig` -> `src/models/arch/legacy/transformer/mpt.zig`
 // Reason: keep older/less common architectures grouped under legacy while preserving full support.
 // Diff: moved file + updated import paths only.
@@ -226,7 +225,10 @@ fn build_mpt_common(base: *llm_graph_context, model: *llama_model_repr) BuildErr
     base.cb(cur, "result_output", -1);
     base.res.*.t_logits = cur;
 
-    base.gf.build_forward_expand(cur) catch return BuildError.InitFailed;
+    base.gf.build_forward_expand(cur) catch |err| {
+        std.log.warn("mpt build_forward_expand failed: {}", .{err});
+        return BuildError.InitFailed;
+    };
 }
 
 pub const llm_build_mpt = struct {

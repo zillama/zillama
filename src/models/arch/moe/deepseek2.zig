@@ -1,4 +1,3 @@
-// Ported from vendor/llama.cpp/src/models/deepseek2.cpp: `llm_build_deepseek2`
 // Refactor: moved `llm_build_deepseek2` from `src/models/deepseek2.zig` -> `src/models/arch/moe/deepseek2.zig`
 // Reason: group graph builders by architecture type (transformer/moe/ssm).
 // Diff: updated import paths only.
@@ -73,7 +72,10 @@ fn build_attn_mla(
         cur = try ctx0.build_lora_mm(w, cur);
     }
 
-    base.gf.build_forward_expand(cur) catch return BuildError.InitFailed;
+    base.gf.build_forward_expand(cur) catch |err| {
+        std.log.warn("deepseek2 build_forward_expand failed: {}", .{err});
+        return BuildError.InitFailed;
+    };
 
     return cur;
 }
@@ -492,7 +494,10 @@ fn build_deepseek2_common(base: *llm_graph_context, model: *llama_model_repr) Bu
     base.cb(out, "result_output", -1);
     base.res.*.t_logits = out;
 
-    base.gf.build_forward_expand(out) catch return BuildError.InitFailed;
+    base.gf.build_forward_expand(out) catch |err| {
+        std.log.warn("deepseek2 build_forward_expand failed: {}", .{err});
+        return BuildError.InitFailed;
+    };
 }
 
 pub const llm_build_deepseek2 = struct {

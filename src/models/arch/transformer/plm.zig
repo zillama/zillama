@@ -1,5 +1,4 @@
 // PLM (Protocol Language Model) graph builder (stub)
-// Ported from vendor/llama.cpp/src/models/plm.cpp: `llm_build_plm`
 //
 // Status: Skipped (reason: PLM graph builder port is incomplete; this stub keeps
 // the project building while other architectures and backends are validated.)

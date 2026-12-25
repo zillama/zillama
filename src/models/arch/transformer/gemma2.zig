@@ -1,4 +1,3 @@
-// Ported from vendor/llama.cpp/src/models/gemma2-iswa.cpp: `llm_build_gemma2_iswa`
 // Refactor: moved `llm_build_gemma2_iswa` from `src/models/gemma2.zig` -> `src/models/arch/transformer/gemma2.zig`
 // Reason: group graph builders by architecture type (transformer/moe/ssm).
 // Diff: updated import paths only.
@@ -237,10 +236,12 @@ fn build_gemma2_iswa_common(base: *llm_graph_context, model: *llama_model_repr) 
     base.cb(cur, "result_output", -1);
     base.res.*.t_logits = cur;
 
-    base.gf.build_forward_expand(cur) catch return BuildError.InitFailed;
+    base.gf.build_forward_expand(cur) catch |err| {
+        std.log.warn("gemma2 build_forward_expand failed: {}", .{err});
+        return BuildError.InitFailed;
+    };
 }
 
-/// Ported from vendor/llama.cpp/src/models/gemma2-iswa.cpp: `llm_build_gemma2_iswa`
 pub const llm_build_gemma2_iswa = struct {
     base: llm_graph_context,
 

@@ -1,9 +1,6 @@
 const std = @import("std");
 const gguf = @import("gguf.zig");
 
-// Ported from vendor/llama.cpp/src/llama-vocab.cpp: GPT-2 BPE tokenizer path
-// (tokenizer type "gpt2" backed by GGUF keys like `tokenizer.ggml.tokens`).
-
 pub const Error = error{
     UnsupportedTokenizer,
     MissingTokenizerData,
@@ -37,8 +34,6 @@ pub const Tokenizer = struct {
     allocator: std.mem.Allocator,
 
     // Controls the regex-like pre-tokenization step before byte-BPE.
-    // Ported from vendor/llama.cpp/src/llama-vocab.cpp: pre-tokenizer selection
-    // based on `tokenizer.ggml.pre`.
     pre: PreTokenizer,
 
     // GGUF-backed token strings (non-owning; live as long as GGUF mmap lives).
@@ -61,10 +56,16 @@ pub const Tokenizer = struct {
     byte_decoder: std.AutoHashMap(u21, u8),
 
     pub fn init(allocator: std.mem.Allocator, ctx: *const gguf.Context) !Tokenizer {
-        const model = ctx.kvGetString("tokenizer.ggml.model") catch return Error.MissingTokenizerData;
+        const model = ctx.kvGetString("tokenizer.ggml.model") catch |err| {
+            std.log.warn("failed reading 'tokenizer.ggml.model': {}", .{err});
+            return Error.MissingTokenizerData;
+        };
         if (!std.ascii.eqlIgnoreCase(model, "gpt2")) return Error.UnsupportedTokenizer;
 
-        const tok_pre = ctx.kvGetString("tokenizer.ggml.pre") catch "";
+        const tok_pre = ctx.kvGetString("tokenizer.ggml.pre") catch |err| blk: {
+            if (err != error.KeyNotFound) std.log.warn("failed reading 'tokenizer.ggml.pre': {}", .{err});
+            break :blk "";
+        };
         const pre: PreTokenizer = if (std.ascii.eqlIgnoreCase(tok_pre, "qwen2")) .qwen2 else .gpt2;
 
         const tokens = try ctx.kvGetArrayStringsAlloc(allocator, "tokenizer.ggml.tokens");
@@ -448,12 +449,12 @@ fn buildSpecialTokenList(allocator: std.mem.Allocator, token_to_id: *const std.S
     const candidates = [_][]const u8{
         "<｜Assistant｜>",
         "<｜User｜>",
-        "<|im_start|>",
         "</think>",
         "<think>",
+        "<|im_start|>",
         "<|im_end|>",
-    };
         "<|endoftext|>",
+    };
 
     var list = std.ArrayList(SpecialToken).empty;
     errdefer list.deinit(allocator);
@@ -474,8 +475,7 @@ fn buildSpecialTokenList(allocator: std.mem.Allocator, token_to_id: *const std.S
 }
 
 fn buildByteUnicodeMaps(encoder: *[256]u21, decoder: *std.AutoHashMap(u21, u8)) !void {
-    // Ported from the well-known GPT-2 `bytes_to_unicode()` approach.
-    // This avoids hardcoding a 256-entry table.
+    // Avoids hardcoding a 256-entry table.
 
     var scratch_buf: [4096]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&scratch_buf);

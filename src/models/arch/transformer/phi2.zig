@@ -1,5 +1,3 @@
-// Ported from vendor/llama.cpp/src/models/phi2.cpp: `llm_build_phi2`
-//
 // Notes:
 // - Minimal graph-construction port.
 // - Vendor scales Q (not kq) for Phi-2 to avoid precision issues.
@@ -216,7 +214,10 @@ fn build_phi2_common(base: *llm_graph_context, model: *llama_model_repr) BuildEr
     base.cb(cur, "result_output", -1);
     base.res.*.t_logits = cur;
 
-    base.gf.build_forward_expand(cur) catch return BuildError.InitFailed;
+    base.gf.build_forward_expand(cur) catch |err| {
+        std.log.warn("phi2 build_forward_expand failed: {}", .{err});
+        return BuildError.InitFailed;
+    };
 }
 
 pub const llm_build_phi2 = struct {

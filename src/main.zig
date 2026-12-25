@@ -16,10 +16,16 @@ fn argSlice(arg: [:0]const u8) []const u8 {
 }
 
 fn setEnvBestEffort(allocator: std.mem.Allocator, name: []const u8, value: []const u8) void {
-    const name_z = allocator.dupeSentinel(u8, name, 0) catch return;
+    const name_z = allocator.dupeSentinel(u8, name, 0) catch |err| {
+        std.log.warn("failed to allocate env var name '{s}': {}", .{ name, err });
+        return;
+    };
     defer allocator.free(name_z);
 
-    const value_z = allocator.dupeSentinel(u8, value, 0) catch return;
+    const value_z = allocator.dupeSentinel(u8, value, 0) catch |err| {
+        std.log.warn("failed to allocate env var value for '{s}': {}", .{ name, err });
+        return;
+    };
     defer allocator.free(value_z);
 
     _ = setenv(name_z.ptr, value_z.ptr, 1);
@@ -80,20 +86,23 @@ pub fn main(init: std.process.Init) !void {
         const no_chat = hasFlag(args, "--no-chat");
         const dump_tokens = hasFlag(args, "--dump-tokens");
         const verbose = hasFlag(args, "--verbose");
+        const shards = try parseShardFlags(allocator, args);
+        defer if (shards.len != 0) allocator.free(shards);
 
         const n_predict = parseFlagU32Optional(args, "--n-predict") orelse 64;
         const top_k = parseFlagU32Optional(args, "--top-k") orelse 40;
         const seed = parseFlagU64Optional(args, "--seed") orelse 0;
 
         const temp = parseFlagF32Optional(args, "--temp") orelse 0.8;
-        const shards = try parseShardFlags(allocator, args);
-        defer if (shards.len != 0) allocator.free(shards);
         const top_p = parseFlagF32Optional(args, "--top-p") orelse 0.95;
 
         const n_ctx_flag = parseFlagU32Optional(args, "--n-ctx");
         const n_ctx_env: ?u32 = blk: {
             const env_val = env_compat.getenv("ZILLAMA_N_CTX") orelse break :blk null;
-            break :blk std.fmt.parseInt(u32, env_val, 10) catch null;
+            break :blk std.fmt.parseInt(u32, env_val, 10) catch |err| {
+                std.log.warn("ignoring invalid ZILLAMA_N_CTX='{s}': {}", .{ env_val, err });
+                break :blk null;
+            };
         };
 
         // Default to a conservative cap to avoid VRAM blowups on large-context models.
@@ -107,11 +116,15 @@ pub fn main(init: std.process.Init) !void {
 
         const prefill_max_tokens_u32 = parseFlagU32Optional(args, "--prefill-max-tokens") orelse blk: {
             const env_val = env_compat.getenv("ZILLAMA_PREFILL_MAX_TOKENS") orelse break :blk 512;
-            break :blk std.fmt.parseInt(u32, env_val, 10) catch 512;
+            break :blk std.fmt.parseInt(u32, env_val, 10) catch |err| {
+                std.log.warn("ignoring invalid ZILLAMA_PREFILL_MAX_TOKENS='{s}': {} (using 512)", .{ env_val, err });
+                break :blk 512;
+            };
         };
         const prefill_max_tokens: usize = @max(@as(usize, 1), @as(usize, @intCast(prefill_max_tokens_u32)));
 
         try cli.run(allocator, model_path, .{
+            .shards = shards,
             .prompt = prompt,
             .interactive = interactive,
             .chat = chat,
@@ -124,7 +137,6 @@ pub fn main(init: std.process.Init) !void {
             .top_p = top_p,
             .seed = seed,
             .prefill_max_tokens = prefill_max_tokens,
-            .shards = shards,
             .dump_tokens = dump_tokens,
             .verbose = verbose,
         });
@@ -286,6 +298,7 @@ fn printHelp(exe: []const u8) void {
             "  cli                   Run a minimal llama-like text REPL\n\n" ++
             "Options:\n" ++
             "  --model <path>         Path to a GGUF model\n" ++
+            "  --ple, --shard <paths> Extra GGUF shards, comma-separated; repeatable\n" ++
             "  --prompt <text>        Initial prompt (required unless --interactive)\n" ++
             "  --interactive          Read prompts from stdin (REPL style)\n" ++
             "  --chat                 Force chat-template wrapping (GGUF tokenizer.chat_template)\n" ++
@@ -298,7 +311,6 @@ fn printHelp(exe: []const u8) void {
             "  --top-p <f>            Top-p sampling (default 0.95)\n" ++
             "  --seed <u64>           RNG seed (default 0)\n" ++
             "  --prefill-max-tokens <n>  Prompt prefill chunk size (default 512; env: ZILLAMA_PREFILL_MAX_TOKENS)\n" ++
-            "  --ple, --shard <paths> Extra GGUF shards, comma-separated; repeatable\n" ++
             "  --dump-tokens          Debug: print prompt/generated token IDs\n" ++
             "  --verbose              Print an Ollama-like timing summary\n" ++
             "  --vulkan-autotune      Enable Vulkan autotune (env: GGML_VK_AUTOTUNE=1)\n" ++
@@ -319,18 +331,6 @@ fn parseFlagValue(args: []const [:0]const u8, flag: []const u8) ![]const u8 {
     return error.MissingArgument;
 }
 
-fn parseFlagValueOptional(args: []const [:0]const u8, flag: []const u8) ?[]const u8 {
-    var i: usize = 1;
-    while (i + 1 < args.len) : (i += 1) {
-        if (std.mem.eql(u8, argSlice(args[i]), flag)) return argSlice(args[i + 1]);
-    }
-    return null;
-}
-
-fn hasFlag(args: []const [:0]const u8, flag: []const u8) bool {
-    for (args[1..]) |arg| {
-        if (std.mem.eql(u8, argSlice(arg), flag)) return true;
-    }
 fn parseShardFlags(allocator: std.mem.Allocator, args: []const [:0]const u8) ![][]const u8 {
     var paths: std.ArrayList([]const u8) = .empty;
     errdefer paths.deinit(allocator);
@@ -354,12 +354,12 @@ fn parseShardFlags(allocator: std.mem.Allocator, args: []const [:0]const u8) ![]
     return paths.toOwnedSlice(allocator);
 }
 
-    return false;
-}
-
-fn parseFlagU32Optional(args: []const [:0]const u8, flag: []const u8) ?u32 {
-    const s = parseFlagValueOptional(args, flag) orelse return null;
-    return std.fmt.parseInt(u32, s, 10) catch null;
+fn parseFlagValueOptional(args: []const [:0]const u8, flag: []const u8) ?[]const u8 {
+    var i: usize = 1;
+    while (i + 1 < args.len) : (i += 1) {
+        if (std.mem.eql(u8, argSlice(args[i]), flag)) return argSlice(args[i + 1]);
+    }
+    return null;
 }
 
 test "cli shard flags accept --ple and --shard aliases repeatedly" {
@@ -376,14 +376,35 @@ test "cli shard flags accept --ple and --shard aliases repeatedly" {
     try std.testing.expectEqualStrings("fourth.gguf", paths[2]);
 }
 
+fn hasFlag(args: []const [:0]const u8, flag: []const u8) bool {
+    for (args[1..]) |arg| {
+        if (std.mem.eql(u8, argSlice(arg), flag)) return true;
+    }
+    return false;
+}
+
+fn parseFlagU32Optional(args: []const [:0]const u8, flag: []const u8) ?u32 {
+    const s = parseFlagValueOptional(args, flag) orelse return null;
+    return std.fmt.parseInt(u32, s, 10) catch |err| {
+        std.log.warn("ignoring invalid u32 value '{s}' for {s}: {}", .{ s, flag, err });
+        return null;
+    };
+}
+
 fn parseFlagU64Optional(args: []const [:0]const u8, flag: []const u8) ?u64 {
     const s = parseFlagValueOptional(args, flag) orelse return null;
-    return std.fmt.parseInt(u64, s, 10) catch null;
+    return std.fmt.parseInt(u64, s, 10) catch |err| {
+        std.log.warn("ignoring invalid u64 value '{s}' for {s}: {}", .{ s, flag, err });
+        return null;
+    };
 }
 
 fn parseFlagF32Optional(args: []const [:0]const u8, flag: []const u8) ?f32 {
     const s = parseFlagValueOptional(args, flag) orelse return null;
-    return std.fmt.parseFloat(f32, s) catch null;
+    return std.fmt.parseFloat(f32, s) catch |err| {
+        std.log.warn("ignoring invalid f32 value '{s}' for {s}: {}", .{ s, flag, err });
+        return null;
+    };
 }
 
 fn cmdGgufInspect(allocator: std.mem.Allocator, model_path: []const u8) !void {
@@ -438,8 +459,14 @@ fn cmdLoad(allocator: std.mem.Allocator, model_path: []const u8, shard_paths: []
     var loaded = try model_loader_gguf.loadWithShards(allocator, model_path, shard_paths);
     defer loaded.deinit();
 
-    const arch_str = loaded.gguf_ctx.kvGetString("general.architecture") catch "<unknown>";
-    const name = loaded.gguf_ctx.kvGetString("general.name") catch "<unknown>";
+    const arch_str = loaded.gguf_ctx.kvGetString("general.architecture") catch |err| blk: {
+        if (err != error.KeyNotFound) std.log.warn("failed reading 'general.architecture': {}", .{err});
+        break :blk "<unknown>";
+    };
+    const name = loaded.gguf_ctx.kvGetString("general.name") catch |err| blk: {
+        if (err != error.KeyNotFound) std.log.warn("failed reading 'general.name': {}", .{err});
+        break :blk "<unknown>";
+    };
     const n_layer: u32 = @intCast(loaded.layers.len);
 
     std.debug.print("Loaded GGUF model:\n", .{});

@@ -954,7 +954,7 @@ pub const llama_cparams = struct {
     cb_eval_user_data: ggml.ggml_cb_user_data,
 };
 
-// Graph input/result/params types (ported from vendor/llama.cpp/src/llama-graph.h)
+// Graph input/result/params types
 pub const llama_memory_recurrent_context_struct = extern struct {};
 pub const llama_memory_recurrent_context = *llama_memory_recurrent_context_struct;
 
@@ -1058,8 +1058,15 @@ pub const llama_model_build_graph_error = error{
     InitFailed,
 };
 
-// Ported from vendor/llama.cpp/src/llama-model.cpp: `llama_model::build_graph`
-//
+fn mapBuildError(arch: llm_arch, has_res: bool, err: anyerror) llama_model_build_graph_error {
+    if (has_res) {
+        std.log.warn("graph build failed for {s}: {}", .{ @tagName(arch), err });
+    } else {
+        std.log.debug("graph build failed for {s} (no result buffer): {}", .{ @tagName(arch), err });
+    }
+    return error.InitFailed;
+}
+
 // Builds the forward compute graph for the given model architecture, writing
 // graph nodes into `params.res.gf` and tensor handles into `params.res.*`.
 //
@@ -1079,7 +1086,7 @@ pub fn llama_model_build_graph(model: llama_model, params: llm_graph_params) lla
 
     switch (m.arch) {
         .LLM_ARCH_PHI2 => {
-            _ = models.phi2.llm_build_phi2.init(m, params) catch return error.InitFailed;
+            _ = models.phi2.llm_build_phi2.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
         },
         .LLM_ARCH_PHI3,
         .LLM_ARCH_PHIMOE,
@@ -1087,26 +1094,26 @@ pub fn llama_model_build_graph(model: llama_model, params: llm_graph_params) lla
             // Vendor selects ISWA variant when `hparams.swa_type != NONE`.
             // vendor/llama.cpp/src/llama-model.cpp: `llama_model::build_graph`
             if (params.hparams.swa_type == 0) {
-                _ = models.phi3.llm_build_phi3.init(m, params) catch return error.InitFailed;
+                _ = models.phi3.llm_build_phi3.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
             } else {
-                _ = models.phi3.llm_build_phi3_iswa.init(m, params) catch return error.InitFailed;
+                _ = models.phi3.llm_build_phi3_iswa.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
             }
         },
         .LLM_ARCH_OLMO => {
-            _ = models.olmo.llm_build_olmo.init(m, params) catch return error.InitFailed;
+            _ = models.olmo.llm_build_olmo.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
         },
         .LLM_ARCH_CHATGLM => return error.UnsupportedArch,
         .LLM_ARCH_OLMO2 => {
             // Vendor selects ISWA variant when `hparams.swa_type != NONE`.
             // vendor/llama.cpp/src/llama-model.cpp: `llama_model::build_graph`
             if (params.hparams.swa_type == 0) {
-                _ = models.olmo2.llm_build_olmo2.init(m, params) catch return error.InitFailed;
+                _ = models.olmo2.llm_build_olmo2.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
             } else {
-                _ = models.olmo2.llm_build_olmo2_iswa.init(m, params) catch return error.InitFailed;
+                _ = models.olmo2.llm_build_olmo2_iswa.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
             }
         },
         .LLM_ARCH_QWEN => {
-            _ = models.qwen.llm_build_qwen.init(m, params) catch return error.InitFailed;
+            _ = models.qwen.llm_build_qwen.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
         },
         .LLM_ARCH_BERT,
         .LLM_ARCH_NOMIC_BERT,
@@ -1114,152 +1121,152 @@ pub fn llama_model_build_graph(model: llama_model, params: llm_graph_params) lla
         .LLM_ARCH_JINA_BERT_V2,
         .LLM_ARCH_JINA_BERT_V3,
         => {
-            _ = models.bert.llm_build_bert.init(m, params) catch return error.InitFailed;
+            _ = models.bert.llm_build_bert.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
         },
         .LLM_ARCH_NEO_BERT => {
-            _ = models.neo_bert.llm_build_neo_bert.init(m, params) catch return error.InitFailed;
+            _ = models.neo_bert.llm_build_neo_bert.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
         },
         .LLM_ARCH_FALCON => {
-            _ = models.falcon.llm_build_falcon.init(m, params) catch return error.InitFailed;
+            _ = models.falcon.llm_build_falcon.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
         },
         .LLM_ARCH_BLOOM => {
-            _ = models.bloom.llm_build_bloom.init(m, params) catch return error.InitFailed;
+            _ = models.bloom.llm_build_bloom.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
         },
         .LLM_ARCH_STABLELM => {
-            _ = models.stablelm.llm_build_stablelm.init(m, params) catch return error.InitFailed;
+            _ = models.stablelm.llm_build_stablelm.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
         },
         .LLM_ARCH_CODESHELL => {
-            _ = models.codeshell.llm_build_codeshell.init(m, params) catch return error.InitFailed;
+            _ = models.codeshell.llm_build_codeshell.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
         },
         .LLM_ARCH_STARCODER => {
-            _ = models.starcoder.llm_build_starcoder.init(m, params) catch return error.InitFailed;
+            _ = models.starcoder.llm_build_starcoder.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
         },
         .LLM_ARCH_STARCODER2 => {
-            _ = models.starcoder2.llm_build_starcoder2.init(m, params) catch return error.InitFailed;
+            _ = models.starcoder2.llm_build_starcoder2.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
         },
         .LLM_ARCH_REFACT => {
-            _ = models.refact.llm_build_refact.init(m, params) catch return error.InitFailed;
+            _ = models.refact.llm_build_refact.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
         },
         .LLM_ARCH_LLAMA => {
-            _ = models.llama.llm_build_llama.init(m, params) catch return error.InitFailed;
+            _ = models.llama.llm_build_llama.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
         },
         .LLM_ARCH_LLAMA4 => {
             // Vendor selects ISWA builder based on `hparams.swa_type`.
             // vendor/llama.cpp/src/llama-hparams.h: `enum llama_swa_type`
             // - NONE = 0
             if (params.hparams.swa_type == 0) {
-                _ = models.llama.llm_build_llama.init(m, params) catch return error.InitFailed;
+                _ = models.llama.llm_build_llama.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
             } else {
-                _ = models.llama.llm_build_llama_iswa.init(m, params) catch return error.InitFailed;
+                _ = models.llama.llm_build_llama_iswa.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
             }
         },
         .LLM_ARCH_GPT2 => {
-            var builder = models.gpt2.llm_build_gpt2.init(m, params) catch return error.InitFailed;
-            builder.build(m) catch return error.InitFailed;
+            var builder = models.gpt2.llm_build_gpt2.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
+            builder.build(m) catch |err| return mapBuildError(m.arch, params.res != null, err);
         },
         .LLM_ARCH_GPTNEOX => {
-            _ = models.gptneox.llm_build_gptneox.init(m, params) catch return error.InitFailed;
+            _ = models.gptneox.llm_build_gptneox.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
         },
         .LLM_ARCH_GEMMA => {
-            _ = models.gemma.llm_build_gemma.init(m, params) catch return error.InitFailed;
+            _ = models.gemma.llm_build_gemma.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
         },
         .LLM_ARCH_GEMMA_EMBEDDING => {
-            _ = models.gemma_embedding.llm_build_gemma_embedding.init(m, params) catch return error.InitFailed;
+            _ = models.gemma_embedding.llm_build_gemma_embedding.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
         },
         .LLM_ARCH_GEMMA2 => {
-            _ = models.gemma2.llm_build_gemma2_iswa.init(m, params) catch return error.InitFailed;
+            _ = models.gemma2.llm_build_gemma2_iswa.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
         },
         .LLM_ARCH_GEMMA3 => {
             // Vendor selects ISWA variant when `hparams.swa_type != NONE`.
             if (params.hparams.swa_type == 0) {
-                _ = models.gemma3.llm_build_gemma3.init(m, params) catch return error.InitFailed;
+                _ = models.gemma3.llm_build_gemma3.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
             } else {
-                _ = models.gemma3.llm_build_gemma3_iswa.init(m, params) catch return error.InitFailed;
+                _ = models.gemma3.llm_build_gemma3_iswa.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
             }
         },
         .LLM_ARCH_GEMMA3N => {
-            _ = models.gemma3n.llm_build_gemma3n_iswa.init(m, params) catch return error.InitFailed;
+            _ = models.gemma3n.llm_build_gemma3n_iswa.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
         },
         .LLM_ARCH_MPT => {
-            _ = models.mpt.llm_build_mpt.init(m, params) catch return error.InitFailed;
+            _ = models.mpt.llm_build_mpt.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
         },
         .LLM_ARCH_DEEPSEEK => {
-            _ = models.deepseek.llm_build_deepseek.init(m, params) catch return error.InitFailed;
+            _ = models.deepseek.llm_build_deepseek.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
         },
         .LLM_ARCH_DEEPSEEK2 => {
-            _ = models.deepseek2.llm_build_deepseek2.init(m, params) catch return error.InitFailed;
+            _ = models.deepseek2.llm_build_deepseek2.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
         },
         .LLM_ARCH_INTERNLM2 => {
-            _ = models.internlm2.llm_build_internlm2.init(m, params) catch return error.InitFailed;
+            _ = models.internlm2.llm_build_internlm2.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
         },
         .LLM_ARCH_MISTRAL3 => {
-            _ = models.mistral3.llm_build_mistral3.init(m, params) catch return error.InitFailed;
+            _ = models.mistral3.llm_build_mistral3.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
         },
         .LLM_ARCH_MINICPM3 => {
-            _ = models.minicpm3.llm_build_minicpm3.init(m, params) catch return error.InitFailed;
+            _ = models.minicpm3.llm_build_minicpm3.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
         },
         .LLM_ARCH_QWEN3 => {
-            _ = models.qwen3.llm_build_qwen3.init(m, params) catch return error.InitFailed;
+            _ = models.qwen3.llm_build_qwen3.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
         },
         .LLM_ARCH_BAICHUAN => {
-            _ = models.baichuan.llm_build_baichuan.init(m, params) catch return error.InitFailed;
+            _ = models.baichuan.llm_build_baichuan.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
         },
         .LLM_ARCH_XVERSE => {
-            _ = models.xverse.llm_build_xverse.init(m, params) catch return error.InitFailed;
+            _ = models.xverse.llm_build_xverse.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
         },
         .LLM_ARCH_COHERE2 => {
-            _ = models.cohere2.llm_build_cohere2_iswa.init(m, params) catch return error.InitFailed;
+            _ = models.cohere2.llm_build_cohere2_iswa.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
         },
         .LLM_ARCH_EXAONE => {
-            _ = models.exaone.llm_build_exaone.init(m, params) catch return error.InitFailed;
+            _ = models.exaone.llm_build_exaone.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
         },
         .LLM_ARCH_EXAONE4 => {
             // Vendor provides ISWA and non-ISWA variants via template instantiation.
             if (params.hparams.swa_type == 0) {
-                _ = models.exaone4.llm_build_exaone4.init(m, params) catch return error.InitFailed;
+                _ = models.exaone4.llm_build_exaone4.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
             } else {
-                _ = models.exaone4.llm_build_exaone4_iswa.init(m, params) catch return error.InitFailed;
+                _ = models.exaone4.llm_build_exaone4_iswa.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
             }
         },
         .LLM_ARCH_T5 => {
-            _ = models.t5_dec.llm_build_t5_dec.init(m, params) catch return error.InitFailed;
+            _ = models.t5_dec.llm_build_t5_dec.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
         },
         .LLM_ARCH_T5ENCODER => {
-            _ = models.t5_enc.llm_build_t5_enc.init(m, params) catch return error.InitFailed;
+            _ = models.t5_enc.llm_build_t5_enc.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
         },
         .LLM_ARCH_NEMOTRON => {
-            _ = models.nemotron.llm_build_nemotron.init(m, params) catch return error.InitFailed;
+            _ = models.nemotron.llm_build_nemotron.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
         },
         .LLM_ARCH_QWEN2 => {
-            _ = models.qwen2.llm_build_qwen2.init(m, params) catch return error.InitFailed;
+            _ = models.qwen2.llm_build_qwen2.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
         },
         .LLM_ARCH_QWEN2MOE => {
-            _ = models.qwen2moe.llm_build_qwen2moe.init(m, params) catch return error.InitFailed;
+            _ = models.qwen2moe.llm_build_qwen2moe.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
         },
         .LLM_ARCH_QWEN3MOE => {
-            _ = models.qwen3moe.llm_build_qwen3moe.init(m, params) catch return error.InitFailed;
+            _ = models.qwen3moe.llm_build_qwen3moe.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
         },
         .LLM_ARCH_QWEN3NEXT => {
-            _ = models.qwen3next.llm_build_qwen3next.init(m, params) catch return error.InitFailed;
+            _ = models.qwen3next.llm_build_qwen3next.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
         },
         .LLM_ARCH_QWEN4EXP => {
-            _ = models.qwen4exp.llm_build_qwen4exp.init(m, params) catch return error.InitFailed;
+            _ = models.qwen4exp.llm_build_qwen4exp.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
         },
         // .LLM_ARCH_PLM => {
-        //     _ = models.plm.llm_build_plm.init(m, params) catch return error.InitFailed;
+        //     _ = models.plm.llm_build_plm.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
         // },
         .LLM_ARCH_COMMAND_R => {
-            _ = models.command_r.llm_build_command_r.init(m, params) catch return error.InitFailed;
+            _ = models.command_r.llm_build_command_r.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
         },
         .LLM_ARCH_GRANITE, .LLM_ARCH_GRANITE_MOE => {
-            _ = models.granite.llm_build_granite.init(m, params) catch return error.InitFailed;
+            _ = models.granite.llm_build_granite.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
         },
         .LLM_ARCH_OLMOE => {
-            _ = models.olmoe.llm_build_olmoe.init(m, params) catch return error.InitFailed;
+            _ = models.olmoe.llm_build_olmoe.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
         },
         // TODO: Mamba/DBRX builders need tensor.dims/strides API alignment
         .LLM_ARCH_DBRX => {
-            _ = models.dbrx.llm_build_dbrx.init(m, params) catch return error.InitFailed;
+            _ = models.dbrx.llm_build_dbrx.init(m, params) catch |err| return mapBuildError(m.arch, params.res != null, err);
         },
         // Mamba (SSM) builder - WIP, tensor API alignment needed
         .LLM_ARCH_MAMBA, .LLM_ARCH_MAMBA2 => return error.UnsupportedArch,
@@ -1336,6 +1343,7 @@ test "llama_model_build_graph: supported arches are handled (not UnsupportedArch
         .LLM_ARCH_QWEN2MOE,
         .LLM_ARCH_QWEN3MOE,
         .LLM_ARCH_QWEN3NEXT,
+        .LLM_ARCH_QWEN4EXP,
         // New high-priority model ports (2025-12-16)
         .LLM_ARCH_COMMAND_R,
         .LLM_ARCH_GRANITE,
@@ -1343,7 +1351,6 @@ test "llama_model_build_graph: supported arches are handled (not UnsupportedArch
         .LLM_ARCH_OLMOE,
         .LLM_ARCH_DBRX,
         // Mamba (SSM) architectures WIP - need tensor API alignment
-        .LLM_ARCH_QWEN4EXP,
         // .LLM_ARCH_MAMBA,
         // .LLM_ARCH_MAMBA2,
     };
@@ -1434,7 +1441,7 @@ comptime {
     _ = models.xverse.llm_build_xverse;
     // _ = models.glm4.llm_build_glm4;
     _ = models.qwen3next.llm_build_qwen3next;
+    _ = models.qwen4exp.llm_build_qwen4exp;
     _ = models.qwen3moe.llm_build_qwen3moe;
     _ = models.afmoe;
 }
-    _ = models.qwen4exp.llm_build_qwen4exp;

@@ -1,4 +1,3 @@
-// Ported from vendor/llama.cpp/src/models/gemma-embedding.cpp: `llm_build_gemma_embedding`
 // Refactor: moved `llm_build_gemma_embedding` from `src/models/gemma_embedding.zig` -> `src/models/arch/embedding/gemma_embedding.zig`
 // Reason: group graph builders by architecture type (transformer/moe/ssm).
 // Diff: updated import paths only.
@@ -262,10 +261,12 @@ fn build_gemma_embedding_common(base: *llm_graph_context, model: *llama_model_re
     base.cb(cur, "result_norm", -1);
     base.res.*.t_embd = cur;
 
-    base.gf.build_forward_expand(cur) catch return BuildError.InitFailed;
+    base.gf.build_forward_expand(cur) catch |err| {
+        std.log.warn("gemma_embedding build_forward_expand failed: {}", .{err});
+        return BuildError.InitFailed;
+    };
 }
 
-/// Ported from vendor/llama.cpp/src/models/gemma-embedding.cpp: `llm_build_gemma_embedding`
 pub const llm_build_gemma_embedding = struct {
     base: llm_graph_context,
 

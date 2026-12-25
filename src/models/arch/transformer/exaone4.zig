@@ -1,4 +1,3 @@
-// Ported from vendor/llama.cpp/src/models/exaone4.cpp: `llm_build_exaone4<false|true>`
 // Minimal graph-construction port using the common `graph.build_*` helpers.
 
 const std = @import("std");
@@ -181,7 +180,10 @@ fn build_exaone4_common(base: *llm_graph_context, model: *llama_model_repr) Buil
     base.cb(cur, "result_output", -1);
     base.res.*.t_logits = cur;
 
-    base.gf.build_forward_expand(cur) catch return BuildError.InitFailed;
+    base.gf.build_forward_expand(cur) catch |err| {
+        std.log.warn("exaone4 build_forward_expand failed: {}", .{err});
+        return BuildError.InitFailed;
+    };
 }
 
 pub const llm_build_exaone4 = struct {

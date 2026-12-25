@@ -1,4 +1,3 @@
-// Ported from vendor/llama.cpp/src/models/bert.cpp: `llm_build_bert`
 //
 // BERT-family graph builder (encoder-only / embeddings output).
 //
@@ -398,10 +397,12 @@ fn build_bert_common(base: *llm_graph_context, model: *llama_model_repr) BuildEr
     base.cb(inpL, "result_embd", -1);
     base.res.*.t_embd = inpL;
 
-    base.gf.build_forward_expand(inpL) catch return BuildError.InitFailed;
+    base.gf.build_forward_expand(inpL) catch |err| {
+        std.log.warn("bert build_forward_expand failed: {}", .{err});
+        return BuildError.InitFailed;
+    };
 }
 
-// Ported from vendor/llama.cpp/src/models/bert.cpp: `struct llm_build_bert`
 pub const llm_build_bert = struct {
     base: llm_graph_context,
 

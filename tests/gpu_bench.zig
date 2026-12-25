@@ -30,9 +30,15 @@ fn deviceLabel(dev_idx: usize, name_buf: []u8) []const u8 {
         const name = std.mem.sliceTo(&dev.properties.device_name, 0);
         var tag_buf: [128]u8 = undefined;
         const tag = dev.formatIdentityTag(&tag_buf);
-        return std.fmt.bufPrint(name_buf, "device {}: {s} ({s})", .{ dev_idx, name, tag }) catch "device";
+        return std.fmt.bufPrint(name_buf, "device {}: {s} ({s})", .{ dev_idx, name, tag }) catch |err| {
+            std.debug.print("warning: deviceLabel truncated for device {}: {}\n", .{ dev_idx, err });
+            return "device";
+        };
     }
-    return std.fmt.bufPrint(name_buf, "device {}", .{dev_idx}) catch "device";
+    return std.fmt.bufPrint(name_buf, "device {}", .{dev_idx}) catch |err| {
+        std.debug.print("warning: deviceLabel truncated for device {}: {}\n", .{ dev_idx, err });
+        return "device";
+    };
 }
 
 /// CPU reference implementation for vector addition
@@ -276,18 +282,33 @@ fn benchmarkTrueMultiDevicePass(allocator: std.mem.Allocator, dev0_idx: usize, d
 
     std.debug.print("\n-- Pass: dev0={s} dev1={s} --\n", .{ label0, label1 });
 
-    const dev0 = vulkan.device_init.getDevice(allocator, dev0_idx) catch return;
-    const dev1 = vulkan.device_init.getDevice(allocator, dev1_idx) catch return;
+    const dev0 = vulkan.device_init.getDevice(allocator, dev0_idx) catch |err| {
+        std.debug.print("skipping multi-device pass: getDevice({}) failed: {}\n", .{ dev0_idx, err });
+        return;
+    };
+    const dev1 = vulkan.device_init.getDevice(allocator, dev1_idx) catch |err| {
+        std.debug.print("skipping multi-device pass: getDevice({}) failed: {}\n", .{ dev1_idx, err });
+        return;
+    };
 
     // Ensure both device buffer contexts exist.
-    vulkan.buffer_context.initGlobalContext(allocator, dev0) catch return;
-    vulkan.buffer_context.initGlobalContext(allocator, dev1) catch return;
+    vulkan.buffer_context.initGlobalContext(allocator, dev0) catch |err| {
+        std.debug.print("skipping multi-device pass: initGlobalContext(dev0={}) failed: {}\n", .{ dev0_idx, err });
+        return;
+    };
+    vulkan.buffer_context.initGlobalContext(allocator, dev1) catch |err| {
+        std.debug.print("skipping multi-device pass: initGlobalContext(dev1={}) failed: {}\n", .{ dev1_idx, err });
+        return;
+    };
 
     // Build a graph that forces at least one op to run on each device:
     //  - c0 = add(a0, b0) allocated on dev0
     //  - c1 = add(a1, b1) allocated on dev1
     //  - out = add(c0, c1) allocated on dev0 (requires migrating c1 -> dev0)
-    const ctx = ggml.ggml_init(allocator, .{ .mem_size = 32 * 1024 * 1024, .no_alloc = false, .pool_allocator = null }) catch return;
+    const ctx = ggml.ggml_init(allocator, .{ .mem_size = 32 * 1024 * 1024, .no_alloc = false, .pool_allocator = null }) catch |err| {
+        std.debug.print("skipping multi-device pass: ggml_init failed: {}\n", .{err});
+        return;
+    };
     defer ggml.ggml_free(ctx);
 
     const a0 = ggml.ggml_new_tensor_1d(ctx, ggml.ggml_type.F32, VECTOR_SIZE);
@@ -314,40 +335,79 @@ fn benchmarkTrueMultiDevicePass(allocator: std.mem.Allocator, dev0_idx: usize, d
     const out = ggml.ggml_add(ctx, c0, c1);
 
     // Place c0 on dev0.
-    if (!vulkan.buffer_context.setActiveDevice(dev0_idx)) return;
-    const buf0 = vulkan.buffer_context.getGlobalContext() orelse return;
-    _ = buf0.allocateAndUpload(a0) catch return;
-    _ = buf0.allocateAndUpload(b0) catch return;
-    _ = buf0.allocateForTensor(c0) catch return;
+    if (!vulkan.buffer_context.setActiveDevice(dev0_idx)) {
+        std.debug.print("skipping multi-device pass: setActiveDevice({}) failed\n", .{dev0_idx});
+        return;
+    }
+    const buf0 = vulkan.buffer_context.getGlobalContext() orelse {
+        std.debug.print("skipping multi-device pass: global context missing for dev{}\n", .{dev0_idx});
+        return;
+    };
+    _ = buf0.allocateAndUpload(a0) catch |err| {
+        std.debug.print("skipping multi-device pass: allocateAndUpload(a0) failed: {}\n", .{err});
+        return;
+    };
+    _ = buf0.allocateAndUpload(b0) catch |err| {
+        std.debug.print("skipping multi-device pass: allocateAndUpload(b0) failed: {}\n", .{err});
+        return;
+    };
+    _ = buf0.allocateForTensor(c0) catch |err| {
+        std.debug.print("skipping multi-device pass: allocateForTensor(c0) failed: {}\n", .{err});
+        return;
+    };
 
     // Place c1 on dev1.
-    if (!vulkan.buffer_context.setActiveDevice(dev1_idx)) return;
-    const buf1 = vulkan.buffer_context.getGlobalContext() orelse return;
-    _ = buf1.allocateAndUpload(a1) catch return;
-    _ = buf1.allocateAndUpload(b1) catch return;
-    _ = buf1.allocateForTensor(c1) catch return;
+    if (!vulkan.buffer_context.setActiveDevice(dev1_idx)) {
+        std.debug.print("skipping multi-device pass: setActiveDevice({}) failed\n", .{dev1_idx});
+        return;
+    }
+    const buf1 = vulkan.buffer_context.getGlobalContext() orelse {
+        std.debug.print("skipping multi-device pass: global context missing for dev{}\n", .{dev1_idx});
+        return;
+    };
+    _ = buf1.allocateAndUpload(a1) catch |err| {
+        std.debug.print("skipping multi-device pass: allocateAndUpload(a1) failed: {}\n", .{err});
+        return;
+    };
+    _ = buf1.allocateAndUpload(b1) catch |err| {
+        std.debug.print("skipping multi-device pass: allocateAndUpload(b1) failed: {}\n", .{err});
+        return;
+    };
+    _ = buf1.allocateForTensor(c1) catch |err| {
+        std.debug.print("skipping multi-device pass: allocateForTensor(c1) failed: {}\n", .{err});
+        return;
+    };
 
     // Final output on dev0.
-    if (!vulkan.buffer_context.setActiveDevice(dev0_idx)) return;
-    _ = buf0.allocateForTensor(out) catch return;
+    if (!vulkan.buffer_context.setActiveDevice(dev0_idx)) {
+        std.debug.print("skipping multi-device pass: setActiveDevice({}) failed\n", .{dev0_idx});
+        return;
+    }
+    _ = buf0.allocateForTensor(out) catch |err| {
+        std.debug.print("skipping multi-device pass: allocateForTensor(out) failed: {}\n", .{err});
+        return;
+    };
 
     var cgraph = try ggml.ggml_cgraph.init(allocator, 64);
     defer cgraph.deinit(allocator);
     try cgraph.build_forward_expand(out);
 
     // Run on a backend context bound to dev0; multi-device scheduler will submit work to dev1 as needed.
-    const backend_ctx0 = vulkan.backend.backendVkInit(allocator, dev0_idx) catch return;
+    const backend_ctx0 = vulkan.backend.backendVkInit(allocator, dev0_idx) catch |err| {
+        std.debug.print("skipping multi-device pass: backendVkInit({}) failed: {}\n", .{ dev0_idx, err });
+        return;
+    };
     defer vulkan.backend.backendVkFree(allocator, backend_ctx0);
 
     // Warmups.
     vulkan.buffer_context.resetMultiDeviceStats();
-    vulkan.buffer_context.setTensorOwner(a0, dev0_idx);
-    vulkan.buffer_context.setTensorOwner(b0, dev0_idx);
-    vulkan.buffer_context.setTensorOwner(c0, dev0_idx);
-    vulkan.buffer_context.setTensorOwner(a1, dev1_idx);
-    vulkan.buffer_context.setTensorOwner(b1, dev1_idx);
-    vulkan.buffer_context.setTensorOwner(c1, dev1_idx);
-    vulkan.buffer_context.setTensorOwner(out, dev0_idx);
+    try vulkan.buffer_context.setTensorOwner(a0, dev0_idx);
+    try vulkan.buffer_context.setTensorOwner(b0, dev0_idx);
+    try vulkan.buffer_context.setTensorOwner(c0, dev0_idx);
+    try vulkan.buffer_context.setTensorOwner(a1, dev1_idx);
+    try vulkan.buffer_context.setTensorOwner(b1, dev1_idx);
+    try vulkan.buffer_context.setTensorOwner(c1, dev1_idx);
+    try vulkan.buffer_context.setTensorOwner(out, dev0_idx);
     try vulkan.backend.backendGraphCompute(backend_ctx0, &cgraph);
 
     // Timed run. Force ownership each iteration so migrations happen every loop (stable comparison).
@@ -355,13 +415,13 @@ fn benchmarkTrueMultiDevicePass(allocator: std.mem.Allocator, dev0_idx: usize, d
     var timer = try Timer.start();
     const iters: usize = 50;
     for (0..iters) |_| {
-        vulkan.buffer_context.setTensorOwner(a0, dev0_idx);
-        vulkan.buffer_context.setTensorOwner(b0, dev0_idx);
-        vulkan.buffer_context.setTensorOwner(c0, dev0_idx);
-        vulkan.buffer_context.setTensorOwner(a1, dev1_idx);
-        vulkan.buffer_context.setTensorOwner(b1, dev1_idx);
-        vulkan.buffer_context.setTensorOwner(c1, dev1_idx);
-        vulkan.buffer_context.setTensorOwner(out, dev0_idx);
+        try vulkan.buffer_context.setTensorOwner(a0, dev0_idx);
+        try vulkan.buffer_context.setTensorOwner(b0, dev0_idx);
+        try vulkan.buffer_context.setTensorOwner(c0, dev0_idx);
+        try vulkan.buffer_context.setTensorOwner(a1, dev1_idx);
+        try vulkan.buffer_context.setTensorOwner(b1, dev1_idx);
+        try vulkan.buffer_context.setTensorOwner(c1, dev1_idx);
+        try vulkan.buffer_context.setTensorOwner(out, dev0_idx);
         try vulkan.backend.backendGraphCompute(backend_ctx0, &cgraph);
     }
     const ns = timer.read();

@@ -1,5 +1,3 @@
-// Ported from vendor/llama.cpp/src/models/minicpm3.cpp: `llm_build_minicpm3`
-//
 // Notes:
 // - Minimal graph-construction port.
 // - Matches vendor's parameterized residual scaling and LM-head scaling.
@@ -325,7 +323,10 @@ fn build_minicpm3_common(base: *llm_graph_context, model: *llama_model_repr) Bui
     base.cb(cur, "result_output", -1);
     base.res.*.t_logits = cur;
 
-    base.gf.build_forward_expand(cur) catch return BuildError.InitFailed;
+    base.gf.build_forward_expand(cur) catch |err| {
+        std.log.warn("minicpm3 build_forward_expand failed: {}", .{err});
+        return BuildError.InitFailed;
+    };
 }
 
 pub const llm_build_minicpm3 = struct {

@@ -2,9 +2,6 @@ const std = @import("std");
 const gguf = @import("gguf.zig");
 const gpt2 = @import("tokenizer_gpt2.zig");
 
-// Ported from vendor/llama.cpp/src/llama-vocab.cpp: tokenizer dispatch based on
-// `tokenizer.ggml.model` (this wrapper currently supports the "gpt2" path).
-
 pub const Error = gpt2.Error;
 pub const TokenId = gpt2.TokenId;
 
@@ -29,7 +26,6 @@ pub const Tokenizer = struct {
             .eom = kvGetTokenIdOptional(ctx, "tokenizer.ggml.eom_token_id"),
         };
 
-        // Ported from vendor/llama.cpp/src/llama-vocab.cpp: `llama_add_bos_token` / `llama_add_eos_token`
         // Default to `true` when GGUF keys are missing (matches typical llama.cpp behavior).
         const add_bos_token = kvGetBoolDefault(ctx, "tokenizer.ggml.add_bos_token", true);
         const add_eos_token = kvGetBoolDefault(ctx, "tokenizer.ggml.add_eos_token", true);
@@ -76,17 +72,28 @@ pub const Tokenizer = struct {
 
 fn kvGetTokenIdOptional(ctx: *const gguf.Context, key: []const u8) ?TokenId {
     if (ctx.kvGetU32(key)) |u| {
-        return u;  // u32 → u32 direct
-    } else |_| {}
+        return u; // u32 -> u32 direct
+    } else |err| switch (err) {
+        error.KeyNotFound, gguf.Error.InvalidType => {},
+        else => std.log.warn("failed reading token id '{s}' as u32: {}", .{ key, err }),
+    }
 
     if (ctx.kvGetI32(key)) |v| {
-        if (v < 0) return null;  // reject negative sentinels
-        return @intCast(v);  // safe: v >= 0, fits in u32
-    } else |_| {}
+        if (v < 0) return null; // reject negative sentinels
+        return @intCast(v); // safe: v >= 0, fits in u32
+    } else |err| switch (err) {
+        error.KeyNotFound => {},
+        else => std.log.warn("failed reading token id '{s}' as i32: {}", .{ key, err }),
+    }
 
     return null;
 }
 
 fn kvGetBoolDefault(ctx: *const gguf.Context, key: []const u8, default_value: bool) bool {
-    return ctx.kvGetBool(key) catch default_value;
+    return ctx.kvGetBool(key) catch |err| {
+        if (err != error.KeyNotFound) {
+            std.log.warn("failed reading bool metadata '{s}': {} (using default {})", .{ key, err, default_value });
+        }
+        return default_value;
+    };
 }

@@ -1,4 +1,3 @@
-// Ported from vendor/llama.cpp/src/models/olmoe.cpp: `llm_build_olmoe`
 //
 // Notes:
 // - OLMoE is a MoE variant based on OLMo architecture.
@@ -232,7 +231,10 @@ fn build_olmoe_common(base: *llm_graph_context, model: *llama_model_repr) BuildE
     base.cb(cur, "result_output", -1);
     base.res.*.t_logits = cur;
 
-    base.gf.build_forward_expand(cur) catch return BuildError.InitFailed;
+    base.gf.build_forward_expand(cur) catch |err| {
+        std.log.warn("olmoe build_forward_expand failed: {}", .{err});
+        return BuildError.InitFailed;
+    };
 }
 
 pub const llm_build_olmoe = struct {

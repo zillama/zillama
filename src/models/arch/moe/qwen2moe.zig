@@ -1,4 +1,3 @@
-// Ported from vendor/llama.cpp/src/models/qwen2moe.cpp: `llm_build_qwen2moe`
 // Refactor: moved `llm_build_qwen2moe` from `src/models/qwen2moe.zig` -> `src/models/arch/moe/qwen2moe.zig`
 // Reason: group graph builders by architecture type (transformer/moe/ssm).
 // Diff: updated import paths only.
@@ -193,7 +192,7 @@ fn build_qwen2moe_common(base: *llm_graph_context, model: *llama_model_repr) Bui
             base.cb(cur_gate_inp, "ffn_shexp_gate_inp", il_i);
 
             // sigmoid-ish gate: silu(x)/x
-            const silu_gate = ctx0.silu(cur_gate_inp) catch unreachable;
+            const silu_gate = try ctx0.silu(cur_gate_inp);
             const cur_gate = ggml.ggml_div(ctx0, silu_gate, cur_gate_inp);
             base.cb(cur_gate, "ffn_shexp_gate", il_i);
 
@@ -254,7 +253,10 @@ fn build_qwen2moe_common(base: *llm_graph_context, model: *llama_model_repr) Bui
     base.cb(cur, "result_output", -1);
     base.res.*.t_logits = cur;
 
-    base.gf.build_forward_expand(cur) catch return BuildError.InitFailed;
+    base.gf.build_forward_expand(cur) catch |err| {
+        std.log.warn("qwen2moe build_forward_expand failed: {}", .{err});
+        return BuildError.InitFailed;
+    };
 }
 
 pub const llm_build_qwen2moe = struct {

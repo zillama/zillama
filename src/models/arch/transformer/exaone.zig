@@ -1,4 +1,3 @@
-// Ported from vendor/llama.cpp/src/models/exaone.cpp: `llm_build_exaone`
 //
 // Notes:
 // - Minimal graph-construction port using the common `graph.build_*` helpers.
@@ -192,7 +191,10 @@ fn build_exaone_common(base: *llm_graph_context, model: *llama_model_repr) Build
     base.res.*.t_embd = inpL_out;
     base.res.*.t_logits = cur;
 
-    base.gf.build_forward_expand(cur) catch return BuildError.InitFailed;
+    base.gf.build_forward_expand(cur) catch |err| {
+        std.log.warn("exaone build_forward_expand failed: {}", .{err});
+        return BuildError.InitFailed;
+    };
 }
 
 pub const llm_build_exaone = struct {

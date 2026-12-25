@@ -53,7 +53,10 @@ pub const KvCache = struct {
             //
             // Ported intent from vendor/llama.cpp/src/llama-kv-cache.cpp: per-layer KV cache.
             var name_buf: [64]u8 = undefined;
-            const name = std.fmt.bufPrint(&name_buf, "blk.{d}.k_cache", .{il}) catch "blk.0.k_cache";
+            const name = std.fmt.bufPrint(&name_buf, "blk.{d}.k_cache", .{il}) catch |err| {
+                std.log.warn("failed to format k_cache tensor name for layer {}: {}", .{ il, err });
+                return err;
+            };
             @memset(t.name[0..], 0);
             const n = @min(name.len, t.name.len - 1);
             @memcpy(t.name[0..n], name[0..n]);
@@ -63,7 +66,10 @@ pub const KvCache = struct {
         for (v, 0..) |*dst, il| {
             const t = ggml.ggml_new_tensor_3d(ctx0, ggml.ggml_type.F16, n_embd_kv, n_ctx, 1);
             var name_buf: [64]u8 = undefined;
-            const name = std.fmt.bufPrint(&name_buf, "blk.{d}.v_cache", .{il}) catch "blk.0.v_cache";
+            const name = std.fmt.bufPrint(&name_buf, "blk.{d}.v_cache", .{il}) catch |err| {
+                std.log.warn("failed to format v_cache tensor name for layer {}: {}", .{ il, err });
+                return err;
+            };
             @memset(t.name[0..], 0);
             const n = @min(name.len, t.name.len - 1);
             @memcpy(t.name[0..n], name[0..n]);

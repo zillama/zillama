@@ -1,4 +1,3 @@
-// Ported from vendor/llama.cpp/src/models/starcoder.cpp: `llm_build_starcoder`
 //
 // Notes:
 // - KV-cache / attention masking inputs are not yet wired in the shared Zig attention helper.
@@ -180,10 +179,12 @@ fn build_starcoder_common(base: *llm_graph_context, model: *llama_model_repr) Bu
     base.cb(cur, "result_output", -1);
     base.res.*.t_logits = cur;
 
-    base.gf.build_forward_expand(cur) catch return BuildError.InitFailed;
+    base.gf.build_forward_expand(cur) catch |err| {
+        std.log.warn("starcoder build_forward_expand failed: {}", .{err});
+        return BuildError.InitFailed;
+    };
 }
 
-// Ported from vendor/llama.cpp/src/models/starcoder.cpp: `struct llm_build_starcoder`
 pub const llm_build_starcoder = struct {
     base: llm_graph_context,
 

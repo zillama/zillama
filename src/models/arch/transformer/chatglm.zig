@@ -1,4 +1,3 @@
-// Ported from vendor/llama.cpp/src/models/chatglm.cpp: `llm_build_chatglm`
 //
 // Notes:
 // - Minimal graph-construction port.
@@ -224,7 +223,10 @@ fn build_chatglm_common(base: *llm_graph_context, model: *llama_model_repr) Buil
     base.cb(cur, "result_output", -1);
     base.res.*.t_logits = cur;
 
-    base.gf.build_forward_expand(cur) catch return BuildError.InitFailed;
+    base.gf.build_forward_expand(cur) catch |err| {
+        std.log.warn("chatglm build_forward_expand failed: {}", .{err});
+        return BuildError.InitFailed;
+    };
 }
 
 pub const llm_build_chatglm = struct {

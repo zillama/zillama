@@ -196,12 +196,26 @@ pub fn loadWithShards(allocator: std.mem.Allocator, path: []const u8, shard_path
     // Prefer `<arch>.block_count`, then fall back to the generic `llama.block_count`.
     var n_layer_key_buf: [128]u8 = undefined;
     if (std.fmt.bufPrint(&n_layer_key_buf, "{s}.block_count", .{arch_str})) |n_layer_key| {
-        n_layer_u32 = gctx.kvGetU32(n_layer_key) catch 0;
-    } else |_| {
+        n_layer_u32 = gctx.kvGetU32(n_layer_key) catch |err| blk: {
+            if (err != error.KeyNotFound) std.log.warn("failed reading '{s}': {}", .{ n_layer_key, err });
+            break :blk 0;
+        };
+    } else |err| {
+        std.log.warn("block_count metadata key truncated for arch '{s}': {}", .{ arch_str, err });
         n_layer_u32 = 0;
     }
     if (n_layer_u32 == 0) {
-        n_layer_u32 = gctx.kvGetU32("llama.block_count") catch 0;
+        n_layer_u32 = gctx.kvGetU32("llama.block_count") catch |err| blk: {
+            if (err != error.KeyNotFound) std.log.warn("failed reading 'llama.block_count': {}", .{err});
+            break :blk 0;
+        };
+    }
+    var hparams = std.mem.zeroes(llama.llama_hparams);
+    if (arch == .LLM_ARCH_QWEN4EXP) {
+        try loadQwen4Hparams(&gctx, arch_str, n_layer_u32, &hparams);
+        n_layer_u32 = hparams.qwen4exp.n_layer_all;
+    } else {
+        hparams.n_layer = n_layer_u32;
     }
     const n_layer: usize = @intCast(n_layer_u32);
 
@@ -218,7 +232,10 @@ pub fn loadWithShards(allocator: std.mem.Allocator, path: []const u8, shard_path
     var model: llama.llama_model_repr = .{
         .type = 0,
         .arch = arch,
-        .name = gctx.kvGetString("general.name") catch null,
+        .name = gctx.kvGetString("general.name") catch |err| blk: {
+            if (err != error.KeyNotFound) std.log.warn("failed reading 'general.name': {}", .{err});
+            break :blk null;
+        },
 
         .tok_embd = null,
         .type_embd = null,
@@ -246,6 +263,13 @@ pub fn loadWithShards(allocator: std.mem.Allocator, path: []const u8, shard_path
         .per_layer_model_proj = null,
         .per_layer_proj_norm = null,
 
+        .qwen4exp = .{
+            .hc_head_norm = null,
+            .hc_head_down = null,
+            .hc_head_up = null,
+            .per_layer_tok_embd_scale = null,
+        },
+
         .layers = layers,
 
         .dense_2_out_layers = null,
@@ -263,13 +287,6 @@ pub fn loadWithShards(allocator: std.mem.Allocator, path: []const u8, shard_path
             .kv_overrides = null,
             .vocab_only = false,
             .use_mmap = false,
-        .qwen4exp = .{
-            .hc_head_norm = null,
-            .hc_head_down = null,
-            .hc_head_up = null,
-            .per_layer_tok_embd_scale = null,
-        },
-
             .use_mlock = false,
             .check_tensors = false,
             .use_extra_bufts = false,
@@ -287,6 +304,7 @@ pub fn loadWithShards(allocator: std.mem.Allocator, path: []const u8, shard_path
 
     // Load all tensors, regardless of architecture.
     try loadAllTensors(allocator, tensor_ctx, &gctx, &model);
+    for (extra_contexts.items) |*shard| try loadAllTensors(allocator, tensor_ctx, shard, &model);
 
     // Best-effort mapping for builders that use structured fields.
     // NOTE: These are not required for load() to succeed.
@@ -304,7 +322,6 @@ pub fn loadWithShards(allocator: std.mem.Allocator, path: []const u8, shard_path
         for (layer_slice, 0..) |*layer, i| {
             var name_buf: [96]u8 = undefined;
 
-    for (extra_contexts.items) |*shard| try loadAllTensors(allocator, tensor_ctx, shard, &model);
             layer.attn_norm = findLoadedTensorFmt(&model, &name_buf, "blk.{d}.attn_norm.weight", .{i});
             layer.attn_norm_b = findLoadedTensorFmt(&model, &name_buf, "blk.{d}.attn_norm.bias", .{i});
 
@@ -350,23 +367,6 @@ pub fn loadWithShards(allocator: std.mem.Allocator, path: []const u8, shard_path
                 layer.ssm_out = findLoadedTensorFmt(&model, &name_buf, "blk.{d}.ssm_out.weight", .{i});
             }
 
-            layer.ffn_gate = findLoadedTensorFmt(&model, &name_buf, "blk.{d}.ffn_gate.weight", .{i});
-            layer.ffn_gate_b = findLoadedTensorFmt(&model, &name_buf, "blk.{d}.ffn_gate.bias", .{i});
-            layer.ffn_up = findLoadedTensorFmt(&model, &name_buf, "blk.{d}.ffn_up.weight", .{i});
-            layer.ffn_up_b = findLoadedTensorFmt(&model, &name_buf, "blk.{d}.ffn_up.bias", .{i});
-            layer.ffn_down = findLoadedTensorFmt(&model, &name_buf, "blk.{d}.ffn_down.weight", .{i});
-            layer.ffn_down_b = findLoadedTensorFmt(&model, &name_buf, "blk.{d}.ffn_down.bias", .{i});
-        }
-    }
-
-    return LoadedGgufModel{
-        .allocator = allocator,
-        .gguf_ctx = gctx,
-        .tensor_ctx = tensor_ctx,
-        .model = model,
-        .layers = layers,
-    };
-}
             if (arch == .LLM_ARCH_QWEN4EXP) {
                 const n_embd: i64 = @intCast(hparams.n_embd);
                 const hc: i64 = @intCast(hparams.qwen4exp.dsv4_hc_mult);
@@ -447,15 +447,15 @@ pub fn loadWithShards(allocator: std.mem.Allocator, path: []const u8, shard_path
                 layer.nextn.hc_head_up = findLoadedTensorFmt(&model, &name_buf, "blk.{d}.nextn.hc_head_up.weight", .{i});
             }
 
+            layer.ffn_gate = findLoadedTensorFmt(&model, &name_buf, "blk.{d}.ffn_gate.weight", .{i});
+            layer.ffn_gate_b = findLoadedTensorFmt(&model, &name_buf, "blk.{d}.ffn_gate.bias", .{i});
+            layer.ffn_up = findLoadedTensorFmt(&model, &name_buf, "blk.{d}.ffn_up.weight", .{i});
+            layer.ffn_up_b = findLoadedTensorFmt(&model, &name_buf, "blk.{d}.ffn_up.bias", .{i});
+            layer.ffn_down = findLoadedTensorFmt(&model, &name_buf, "blk.{d}.ffn_down.weight", .{i});
+            layer.ffn_down_b = findLoadedTensorFmt(&model, &name_buf, "blk.{d}.ffn_down.bias", .{i});
+        }
+    }
 
-fn archFromString(arch: []const u8) llama.llm_arch {
-    return ArchStringMap.get(arch) orelse .LLM_ARCH_UNKNOWN;
-}
-
-test "load: maps qwen packed WQKV tensors (blk.* naming)" {
-    const allocator = std.testing.allocator;
-
-    var tmp = std.testing.tmpDir(.{});
     if (arch == .LLM_ARCH_QWEN4EXP) {
         model.qwen4exp.hc_head_norm = try reshapeLoadedTensor(
             findLoadedTensor(&model, "output_hc_norm.weight"),
@@ -473,13 +473,13 @@ test "load: maps qwen packed WQKV tensors (blk.* naming)" {
         if (model.output == null) model.output = model.tok_embd;
     }
 
-    defer tmp.cleanup();
-
-    const path = "minimal-qwen.gguf";
+    return LoadedGgufModel{
+        .allocator = allocator,
+        .gguf_ctx = gctx,
         .gguf_extra_contexts = try extra_contexts.toOwnedSlice(allocator),
-    var f = try tmp.dir.createFile(std.testing.io, path, .{});
-    defer f.close(std.testing.io);
-
+        .tensor_ctx = tensor_ctx,
+        .model = model,
+        .layers = layers,
         .hparams = hparams,
     };
 }
@@ -620,9 +620,9 @@ fn metadataU32Optional(ctx: *const gguf.Context, arch: []const u8, suffix: []con
     return ctx.kvGetU32(key) catch |err| {
         if (err == error.KeyNotFound) return null;
         return err;
-    // Write a minimal GGUF v3 file with enough tensors to validate that
-    // `load()` populates packed QKV fields (`wqkv`/`bqkv`) for Qwen-like models.
-    //
+    };
+}
+
 fn metadataF32(ctx: *const gguf.Context, arch: []const u8, suffix: []const u8) !f32 {
     var key_buf: [160]u8 = undefined;
     const key = try metadataKey(&key_buf, arch, suffix);
@@ -733,6 +733,23 @@ fn readU64Ranges(ctx: *const gguf.Context, arch: []const u8, suffix: []const u8,
     }
 }
 
+fn archFromString(arch: []const u8) llama.llm_arch {
+    return ArchStringMap.get(arch) orelse .LLM_ARCH_UNKNOWN;
+}
+
+test "load: maps qwen packed WQKV tensors (blk.* naming)" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const path = "minimal-qwen.gguf";
+    var f = try tmp.dir.createFile(std.testing.io, path, .{});
+    defer f.close(std.testing.io);
+
+    // Write a minimal GGUF v3 file with enough tensors to validate that
+    // `load()` populates packed QKV fields (`wqkv`/`bqkv`) for Qwen-like models.
+    //
     // Note: the loader doesn't validate shapes here; it only maps pointers.
     var bytes = std.ArrayList(u8).empty;
     defer bytes.deinit(allocator);
@@ -828,23 +845,6 @@ fn readU64Ranges(ctx: *const gguf.Context, arch: []const u8, suffix: []const u8,
     try bytes.appendNTimes(allocator, 0xCD, @intCast(cur_off));
     try f.writeStreamingAll(std.testing.io, bytes.items);
 
-    const full_path = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", tmp.sub_path[0..], path });
-    defer allocator.free(full_path);
-
-    var loaded = try loadWithShards(allocator, full_path, &.{full_shard_path});
-    defer loaded.deinit();
-
-    try std.testing.expect(loaded.model.arch == .LLM_ARCH_QWEN);
-    try std.testing.expect(loaded.model.layers != null);
-    try std.testing.expect(loaded.model.layers.?.len == 1);
-    const layer0 = &loaded.model.layers.?[0];
-    try std.testing.expect(layer0.wqkv != null);
-    try std.testing.expect(layer0.bqkv != null);
-}
-
-test "vendor arch strings are recognized" {
-    const allocator = std.testing.allocator;
-    const path = "vendor/llama.cpp/src/llama-arch.cpp";
     // The extra shard contributes a split attention tensor to the same model.
     const shard_path = "minimal-qwen-00002.gguf";
     var shard_file = try tmp.dir.createFile(std.testing.io, shard_path, .{});
@@ -865,10 +865,29 @@ test "vendor arch strings are recognized" {
     try shard_bytes.appendNTimes(allocator, 0xAB, 8 * 8 * 4);
     try shard_file.writeStreamingAll(std.testing.io, shard_bytes.items);
 
-
-    const text = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, allocator, @fromBackingInt(@intCast(32 * 1024 * 1024)));
+    const full_path = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", tmp.sub_path[0..], path });
+    defer allocator.free(full_path);
     const full_shard_path = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", tmp.sub_path[0..], shard_path });
     defer allocator.free(full_shard_path);
+
+    var loaded = try loadWithShards(allocator, full_path, &.{full_shard_path});
+    defer loaded.deinit();
+
+    try std.testing.expect(loaded.model.arch == .LLM_ARCH_QWEN);
+    try std.testing.expect(loaded.model.layers != null);
+    try std.testing.expect(loaded.model.layers.?.len == 1);
+    const layer0 = &loaded.model.layers.?[0];
+    try std.testing.expect(layer0.wqkv != null);
+    try std.testing.expect(layer0.bqkv != null);
+    try std.testing.expect(layer0.wk != null);
+    try std.testing.expectEqual(@as(usize, 1), loaded.gguf_extra_contexts.len);
+}
+
+test "vendor arch strings are recognized" {
+    const allocator = std.testing.allocator;
+    const path = "vendor/llama.cpp/src/llama-arch.cpp";
+
+    const text = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, allocator, @fromBackingInt(@intCast(32 * 1024 * 1024)));
     defer allocator.free(text);
 
     const marker = "static const std::map<llm_arch, const char *> LLM_ARCH_NAMES";
@@ -879,8 +898,6 @@ test "vendor arch strings are recognized" {
     var depth: usize = 0;
     var i: usize = open_pos;
     while (i < text.len) : (i += 1) {
-    try std.testing.expect(layer0.wk != null);
-    try std.testing.expectEqual(@as(usize, 1), loaded.gguf_extra_contexts.len);
         const c = text[i];
         if (c == '{') depth += 1 else if (c == '}') {
             depth -= 1;
@@ -912,23 +929,6 @@ test "vendor arch strings are recognized" {
     try std.testing.expect(found_any);
 }
 
-fn loadAllTensors(
-    allocator: std.mem.Allocator,
-    ctx: *ggml.ggml_context,
-    gctx: *const gguf.Context,
-    model: *llama.llama_model_repr,
-) !void {
-    const n_i64 = gctx.getNTensors();
-    if (n_i64 <= 0) return;
-    const n: usize = @intCast(n_i64);
-    try model.tensors_by_name.ensureTotalCapacity(allocator, n);
-
-    var i: usize = 0;
-    while (i < n) : (i += 1) {
-        const info = gctx.getTensor(i);
-        const t = try mapTensorByIndex(ctx, gctx, i, info.name);
-        try model.tensors_by_name.append(allocator, .{ .name = info.name, .tensor = t });
-    }
 test "qwen4exp architecture and metadata are recognized" {
     const allocator = std.testing.allocator;
     var bytes = std.ArrayList(u8).empty;
@@ -1141,6 +1141,26 @@ test "qwen4 unsigned metadata rejects negative signed array elements" {
     try std.testing.expectError(error.InvalidQwen4Metadata, readU32ArrayIntoKey(&ctx, "qwen4exp.attention.compress_ratios", &out));
 }
 
+fn loadAllTensors(
+    allocator: std.mem.Allocator,
+    ctx: *ggml.ggml_context,
+    gctx: *const gguf.Context,
+    model: *llama.llama_model_repr,
+) !void {
+    const n_i64 = gctx.getNTensors();
+    if (n_i64 <= 0) return;
+    const n: usize = @intCast(n_i64);
+    try model.tensors_by_name.ensureTotalCapacity(allocator, n);
+
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const info = gctx.getTensor(i);
+        if (findLoadedTensor(model, info.name) != null) {
+            std.log.warn("duplicate tensor '{s}' across GGUF shards; keeping earlier mapping", .{info.name});
+        }
+        const t = try mapTensorByIndex(ctx, gctx, i, info.name);
+        try model.tensors_by_name.append(allocator, .{ .name = info.name, .tensor = t });
+    }
 }
 
 fn findLoadedTensor(model: *const llama.llama_model_repr, name: []const u8) ?*ggml.ggml_tensor {
@@ -1149,26 +1169,6 @@ fn findLoadedTensor(model: *const llama.llama_model_repr, name: []const u8) ?*gg
     }
     return null;
 }
-
-fn findLoadedTensorFmt(model: *const llama.llama_model_repr, buf: []u8, comptime fmt: []const u8, args: anytype) ?*ggml.ggml_tensor {
-    const name = std.fmt.bufPrint(buf, fmt, args) catch return null;
-    return findLoadedTensor(model, name);
-}
-
-fn mapTensor(ctx: *ggml.ggml_context, gctx: *const gguf.Context, name: []const u8) !*ggml.ggml_tensor {
-    const idx = gctx.findTensor(name) orelse return Error.MissingRequiredTensor;
-    return mapTensorByIndex(ctx, gctx, idx, name);
-}
-
-fn mapTensorByIndex(ctx: *ggml.ggml_context, gctx: *const gguf.Context, idx: usize, name: []const u8) !*ggml.ggml_tensor {
-    const info = gctx.getTensor(idx);
-    const data = try gctx.tensorData(idx);
-    const expected = try gctx.tensorNBytes(idx);
-    if (data.len != expected) return Error.InvalidTensorDataSize;
-
-    const t = try ctx.new_tensor_4d(info.type_, info.dims[0], info.dims[1], info.dims[2], info.dims[3]);
-    setTensorName(t, name);
-    t.*.data = @as(*anyopaque, @ptrCast(@constCast(data.ptr)));
 
 fn validateQwen4PleTensors(
     hparams: *const llama.llama_hparams,
@@ -1205,30 +1205,35 @@ fn validateQwen4PleTensors(
     }
 }
 
+fn findLoadedTensorFmt(model: *const llama.llama_model_repr, buf: []u8, comptime fmt: []const u8, args: anytype) ?*ggml.ggml_tensor {
+    const name = std.fmt.bufPrint(buf, fmt, args) catch |err| {
+        std.log.warn("tensor name format '{s}' exceeded buffer ({} bytes): {}", .{ fmt, buf.len, err });
+        return null;
+    };
+    return findLoadedTensor(model, name);
+}
+
+fn mapTensor(ctx: *ggml.ggml_context, gctx: *const gguf.Context, name: []const u8) !*ggml.ggml_tensor {
+    const idx = gctx.findTensor(name) orelse return Error.MissingRequiredTensor;
+    return mapTensorByIndex(ctx, gctx, idx, name);
+}
+
+fn mapTensorByIndex(ctx: *ggml.ggml_context, gctx: *const gguf.Context, idx: usize, name: []const u8) !*ggml.ggml_tensor {
+    const info = gctx.getTensor(idx);
+    const data = try gctx.tensorData(idx);
+    const expected = try gctx.tensorNBytes(idx);
+    if (data.len != expected) return Error.InvalidTensorDataSize;
+
+    const t = try ctx.new_tensor_4d(info.type_, info.dims[0], info.dims[1], info.dims[2], info.dims[3]);
+    setTensorName(t, name);
+    t.*.data = @as(*anyopaque, @ptrCast(@constCast(data.ptr)));
+
     // Sanity-check ggml's computed tensor byte size matches GGUF sizing.
     if (t.nbytes() != expected) return Error.InvalidTensorDataSize;
 
     return t;
 }
 
-fn mapTensorFmt(ctx: *ggml.ggml_context, gctx: *const gguf.Context, buf: []u8, comptime fmt: []const u8, args: anytype) !*ggml.ggml_tensor {
-    const name = try std.fmt.bufPrint(buf, fmt, args);
-    return mapTensor(ctx, gctx, name);
-}
-
-fn mapTensorOptFmt(ctx: *ggml.ggml_context, gctx: *const gguf.Context, buf: []u8, comptime fmt: []const u8, args: anytype) ?*ggml.ggml_tensor {
-    const name = std.fmt.bufPrint(buf, fmt, args) catch return null;
-    const idx = gctx.findTensor(name) orelse return null;
-    return mapTensorByIndex(ctx, gctx, idx, name) catch null;
-}
-
-fn setTensorName(t: *ggml.ggml_tensor, name: []const u8) void {
-    @memset(&t.*.name, 0);
-    const max = t.*.name.len;
-    const n = @min(name.len, max - 1);
-    @memcpy(t.*.name[0..n], name[0..n]);
-    t.*.name[n] = 0;
-}
 // Refactor: mirrors vendor/llama.cpp/src/llama-model-loader.cpp `create_tensor` with `TENSOR_ALLOW_RESHAPE`.
 // Reason: GGUF may store these Qwen4 tensors flattened, while graph broadcasts/matmuls use canonical dimensions.
 // Diff: update only the Zig tensor metadata after validating element and byte counts; the GGUF mapping still owns data.
@@ -1261,3 +1266,27 @@ fn reshapeLoadedTensor(tensor_opt: ?*ggml.ggml_tensor, dims: [4]i64) Error!?*ggm
     return tensor;
 }
 
+fn mapTensorFmt(ctx: *ggml.ggml_context, gctx: *const gguf.Context, buf: []u8, comptime fmt: []const u8, args: anytype) !*ggml.ggml_tensor {
+    const name = try std.fmt.bufPrint(buf, fmt, args);
+    return mapTensor(ctx, gctx, name);
+}
+
+fn mapTensorOptFmt(ctx: *ggml.ggml_context, gctx: *const gguf.Context, buf: []u8, comptime fmt: []const u8, args: anytype) ?*ggml.ggml_tensor {
+    const name = std.fmt.bufPrint(buf, fmt, args) catch |err| {
+        std.log.warn("tensor name format '{s}' exceeded buffer ({} bytes): {}", .{ fmt, buf.len, err });
+        return null;
+    };
+    const idx = gctx.findTensor(name) orelse return null;
+    return mapTensorByIndex(ctx, gctx, idx, name) catch |err| {
+        std.log.warn("failed to map optional tensor '{s}': {}", .{ name, err });
+        return null;
+    };
+}
+
+fn setTensorName(t: *ggml.ggml_tensor, name: []const u8) void {
+    @memset(&t.*.name, 0);
+    const max = t.*.name.len;
+    const n = @min(name.len, max - 1);
+    @memcpy(t.*.name[0..n], name[0..n]);
+    t.*.name[n] = 0;
+}
