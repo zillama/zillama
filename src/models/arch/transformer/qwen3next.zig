@@ -1,5 +1,3 @@
-// Ported from vendor/llama.cpp/src/models/qwen3next.cpp: `llm_build_qwen3next`
-//
 // Notes:
 // - Implements Qwen3Next mixed full-attention + recurrent (delta-net) layers.
 // - Recurrent state reads/writes are backed by the runtime-provided RS cache.
@@ -18,6 +16,26 @@ const llm_graph_params = llama.llm_graph_params;
 pub const BuildError = error{ InvalidArgument, InitFailed, MissingTensor, MissingMemoryContext } || ggml.Error;
 
 const chunk_size: i64 = 64; // vendor: CHUNK_SIZE
+
+// Qwen4Exp uses the same gated-delta recurrence equations and tensor contract.
+// The caller owns recurrent-state extraction and cache writeback.
+pub fn buildDeltaNet(
+    base: *llm_graph_context,
+    q: *ggml.ggml_tensor,
+    k: *ggml.ggml_tensor,
+    v: *ggml.ggml_tensor,
+    g: *ggml.ggml_tensor,
+    beta: *ggml.ggml_tensor,
+    state: *ggml.ggml_tensor,
+    causal_mask: *ggml.ggml_tensor,
+    identity: *ggml.ggml_tensor,
+    il: c_int,
+) BuildError!*ggml.ggml_tensor {
+    if (q.*.dims[2] > chunk_size) {
+        return build_delta_net_chunking(base, q, k, v, g, beta, state, causal_mask, identity, il);
+    }
+    return build_delta_net_recurrent(base, q, k, v, g, beta, state, causal_mask, identity, il);
+}
 
 fn build_norm_gated(base: *llm_graph_context, input: *ggml.ggml_tensor, weights: ?*ggml.ggml_tensor, gate: *ggml.ggml_tensor, il: c_int) BuildError!*ggml.ggml_tensor {
     const ctx0 = base.ctx0;
@@ -74,8 +92,8 @@ fn build_delta_net_chunking(
     const use_qk_l2norm = true;
     if (use_qk_l2norm) {
         const eps_norm: f32 = hparams.f_norm_rms_eps;
-        q = ctx0.l2_norm(q, eps_norm) catch unreachable;
-        k = ctx0.l2_norm(k, eps_norm) catch unreachable;
+        q = try ctx0.l2_norm(q, eps_norm);
+        k = try ctx0.l2_norm(k, eps_norm);
     }
 
     const scale: f32 = 1.0 / std.math.sqrt(@as(f32, @floatFromInt(S_v)));
@@ -94,9 +112,14 @@ fn build_delta_net_chunking(
     q = try ctx0.cont_4d(ggml.ggml_permute(ctx0, q, 0, 2, 1, 3), S_v, n_tokens, H_v, n_seqs);
     k = try ctx0.cont_4d(ggml.ggml_permute(ctx0, k, 0, 2, 1, 3), S_v, n_tokens, H_v, n_seqs);
     v = try ctx0.cont_4d(ggml.ggml_permute(ctx0, v, 0, 2, 1, 3), S_v, n_tokens, H_v, n_seqs);
-    g = try ctx0.cont_4d(ggml.ggml_permute(ctx0, g, 2, 0, 3, 1), n_tokens, 1, H_k, n_seqs);
+    // g input is [1, H, tokens, seqs]; map source axes (1,2,0,3) to get
+    // [tokens, 1, H, seqs] matching the cumsum reshape/broadcast below.
+    g = try ctx0.cont_4d(ggml.ggml_permute(ctx0, g, 1, 2, 0, 3), n_tokens, 1, H_k, n_seqs);
 
-    beta = ggml.ggml_cont(ctx0, ggml.ggml_permute(ctx0, beta, 2, 0, 1, 3));
+    // beta input is [1, H, tokens, seqs]; source-to-destination permute maps
+    // source axes (0,2,1,3) so the result is [1, tokens, H, seqs] for broadcast
+    // against v [S_v, tokens, H, seqs].
+    beta = ggml.ggml_cont(ctx0, ggml.ggml_permute(ctx0, beta, 0, 2, 1, 3));
     state = ggml.ggml_reshape_4d(ctx0, state, S_v, S_v, H_v, n_seqs);
 
     base.cb(q, "q_perm", il);
@@ -123,6 +146,7 @@ fn build_delta_net_chunking(
     base.cb(beta, "beta_pad", il);
     base.cb(g, "g_pad", il);
 
+    if (!v.can_repeat(beta) or !k.can_repeat(beta)) return BuildError.InvalidArgument;
     const v_beta = ggml.ggml_mul(ctx0, v, beta);
     const k_beta = ggml.ggml_mul(ctx0, k, beta);
 
@@ -177,13 +201,13 @@ fn build_delta_net_chunking(
     g = try ctx0.cont_4d(g, chunk_size, 1, n_chunks, H_k * n_seqs);
     beta = try ctx0.cont_4d(beta, 1, chunk_size, n_chunks, H_k * n_seqs);
 
-    const g_cumsum = ctx0.cumsum(g) catch unreachable;
+    const g_cumsum = try ctx0.cumsum(g);
     base.cb(g_cumsum, "g_cumsum", il);
 
     const gcs_i = try ctx0.cont_4d(g_cumsum, chunk_size, 1, n_chunks, H_v * n_seqs);
     const gcs_j = try ctx0.cont_4d(g_cumsum, 1, chunk_size, n_chunks, H_v * n_seqs);
 
-    const gcs_j_broadcast = ctx0.repeat_4d(gcs_j, chunk_size, chunk_size, n_chunks, H_v * n_seqs) catch unreachable;
+    const gcs_j_broadcast = try ctx0.repeat_4d(gcs_j, chunk_size, chunk_size, n_chunks, H_v * n_seqs);
     var decay_mask = ggml.ggml_sub(ctx0, gcs_j_broadcast, gcs_i);
 
     base.cb(decay_mask, "decay_mask", il);
@@ -200,9 +224,11 @@ fn build_delta_net_chunking(
     base.cb(attn, "attn_pre_solve", il);
 
     const attn_lower = ggml.ggml_mul(ctx0, attn, chunked_mask);
-    const lhs = ggml.ggml_sub(ctx0, ctx0.repeat(chunked_identity, attn_lower) catch unreachable, attn_lower);
+    if (!attn_lower.can_repeat(chunked_identity)) return BuildError.InvalidArgument;
+    const repeated_chunked_identity = try ctx0.repeat_4d(chunked_identity, attn_lower.*.dims[0], attn_lower.*.dims[1], attn_lower.*.dims[2], attn_lower.*.dims[3]);
+    const lhs = ggml.ggml_sub(ctx0, repeated_chunked_identity, attn_lower);
 
-    const lin_solve = ctx0.solve_tri(lhs, attn, true, true, false) catch unreachable;
+    const lin_solve = try ctx0.solve_tri(lhs, attn, true, true, false);
     attn = ggml.ggml_mul(ctx0, lin_solve, chunked_mask);
     attn = ggml.ggml_add(ctx0, attn, chunked_identity);
 
@@ -255,7 +281,7 @@ fn build_delta_net_chunking(
 
         const v_prime = ggml.ggml_mul_mat(ctx0, state_t, k_cumdecay_chunk);
 
-        const v_new = ggml.ggml_sub(ctx0, ctx0.repeat(v_chunk, v_prime) catch unreachable, v_prime);
+        const v_new = ggml.ggml_sub(ctx0, try ctx0.repeat(v_chunk, v_prime), v_prime);
         const v_new_t = ggml.ggml_cont(ctx0, ggml.ggml_transpose(ctx0, v_new));
 
         const q_g_exp = ggml.ggml_mul(ctx0, q_chunk, gexp_chunk);
@@ -267,7 +293,7 @@ fn build_delta_net_chunking(
         core_attn_out = if (core_attn_out == null)
             core_attn_out_chunk
         else
-            ctx0.concat(core_attn_out.?, core_attn_out_chunk, 1) catch unreachable;
+            try ctx0.concat(core_attn_out.?, core_attn_out_chunk, 1);
 
         const g_cum_last = ggml.ggml_cont(
             ctx0,
@@ -340,7 +366,7 @@ fn build_delta_net_chunking(
     const flat_output = try ctx0.cont_1d(ggml.ggml_permute(ctx0, output_tokens, 0, 2, 1, 3), S_v * H_v * n_tokens * n_seqs);
     const flat_state = try ctx0.cont_1d(new_state, S_v * S_v * H_v * n_seqs);
 
-    return ctx0.concat(flat_output, flat_state, 0) catch unreachable;
+    return ctx0.concat(flat_output, flat_state, 0);
 }
 
 fn build_delta_net_recurrent(
@@ -377,8 +403,8 @@ fn build_delta_net_recurrent(
     const use_qk_l2norm = true;
     if (use_qk_l2norm) {
         const eps_norm: f32 = hparams.f_norm_rms_eps;
-        q = ctx0.l2_norm(q, eps_norm) catch unreachable;
-        k = ctx0.l2_norm(k, eps_norm) catch unreachable;
+        q = try ctx0.l2_norm(q, eps_norm);
+        k = try ctx0.l2_norm(k, eps_norm);
     }
 
     const scale: f32 = 1.0 / std.math.sqrt(@as(f32, @floatFromInt(S_v)));
@@ -397,9 +423,11 @@ fn build_delta_net_recurrent(
     q = try ctx0.cont_4d(ggml.ggml_permute(ctx0, q, 0, 2, 1, 3), S_v, n_tokens, H_v, n_seqs);
     k = try ctx0.cont_4d(ggml.ggml_permute(ctx0, k, 0, 2, 1, 3), S_v, n_tokens, H_v, n_seqs);
     v = try ctx0.cont_4d(ggml.ggml_permute(ctx0, v, 0, 2, 1, 3), S_v, n_tokens, H_v, n_seqs);
-    g = try ctx0.cont_4d(ggml.ggml_permute(ctx0, g, 2, 0, 3, 1), n_tokens, 1, H_k, n_seqs);
+    // g input is [1, H, tokens, seqs]; map source axes (1,2,0,3) to get
+    // [tokens, 1, H, seqs] matching the cumsum reshape/broadcast below.
+    g = try ctx0.cont_4d(ggml.ggml_permute(ctx0, g, 1, 2, 0, 3), n_tokens, 1, H_k, n_seqs);
 
-    beta = ggml.ggml_cont(ctx0, ggml.ggml_permute(ctx0, beta, 2, 0, 1, 3));
+    beta = ggml.ggml_cont(ctx0, ggml.ggml_permute(ctx0, beta, 0, 2, 1, 3));
     state = ggml.ggml_reshape_4d(ctx0, state, S_v, S_v, H_v, n_seqs);
 
     base.cb(q, "q_perm", il);
@@ -409,10 +437,11 @@ fn build_delta_net_recurrent(
     base.cb(g, "g_perm", il);
     base.cb(state, "state_in", il);
 
+    if (!v.can_repeat(beta) or !k.can_repeat(beta)) return BuildError.InvalidArgument;
     const v_beta = ggml.ggml_mul(ctx0, v, beta);
     const k_beta = ggml.ggml_mul(ctx0, k, beta);
 
-    const g_cumsum = ctx0.cumsum(g) catch unreachable;
+    const g_cumsum = try ctx0.cumsum(g);
 
     base.cb(k_beta, "k_beta", il);
     base.cb(v_beta, "v_beta", il);
@@ -421,7 +450,7 @@ fn build_delta_net_recurrent(
     const gcs_i = try ctx0.cont_4d(g_cumsum, n_tokens, 1, H_v, n_seqs);
     const gcs_j = try ctx0.cont_4d(g_cumsum, 1, n_tokens, H_v, n_seqs);
 
-    const gcs_j_broadcast = ctx0.repeat_4d(gcs_j, n_tokens, n_tokens, H_v, n_seqs) catch unreachable;
+    const gcs_j_broadcast = try ctx0.repeat_4d(gcs_j, n_tokens, n_tokens, H_v, n_seqs);
     var decay_mask = ggml.ggml_sub(ctx0, gcs_j_broadcast, gcs_i);
 
     decay_mask = ggml.ggml_mul(ctx0, decay_mask, causal_diag_mask);
@@ -439,9 +468,12 @@ fn build_delta_net_recurrent(
     base.cb(attn, "attn_pre_rec", il);
 
     const attn_lower = ggml.ggml_mul(ctx0, attn, causal_mask);
-    const lhs = ggml.ggml_sub(ctx0, ctx0.repeat(identity, attn_lower) catch unreachable, attn_lower);
+    if (!attn_lower.can_repeat(identity)) return BuildError.InvalidArgument;
+    // Use repeat_4d directly because ggml-zig's `repeat(a, b)` asserts `a.can_repeat(b)` instead of `b.can_repeat(a)`.
+    const repeated_identity = try ctx0.repeat_4d(identity, attn_lower.*.dims[0], attn_lower.*.dims[1], attn_lower.*.dims[2], attn_lower.*.dims[3]);
+    const lhs = ggml.ggml_sub(ctx0, repeated_identity, attn_lower);
 
-    const lin_solve = ctx0.solve_tri(lhs, attn, true, true, false) catch unreachable;
+    const lin_solve = try ctx0.solve_tri(lhs, attn, true, true, false);
     attn = ggml.ggml_mul(ctx0, lin_solve, causal_mask);
     attn = ggml.ggml_add(ctx0, attn, identity);
 
@@ -476,7 +508,7 @@ fn build_delta_net_recurrent(
     const v_prime = ggml.ggml_mul_mat(ctx0, state_t, k_cumdecay);
     base.cb(v_prime, "v_prime", il);
 
-    const v_new = ggml.ggml_sub(ctx0, ctx0.repeat(v, v_prime) catch unreachable, v_prime);
+    const v_new = ggml.ggml_sub(ctx0, try ctx0.repeat(v, v_prime), v_prime);
     const v_new_t = ggml.ggml_cont(ctx0, ggml.ggml_transpose(ctx0, v_new));
     base.cb(v_new, "v_new", il);
 
@@ -552,7 +584,7 @@ fn build_delta_net_recurrent(
     const flat_output = try ctx0.cont_1d(ggml.ggml_permute(ctx0, core_attn_out, 0, 2, 1, 3), S_v * H_v * n_tokens * n_seqs);
     const flat_state = try ctx0.cont_1d(state, S_v * S_v * H_v * n_seqs);
 
-    return ctx0.concat(flat_output, flat_state, 0) catch unreachable;
+    return ctx0.concat(flat_output, flat_state, 0);
 }
 
 fn build_layer_attn(
@@ -654,7 +686,7 @@ fn build_layer_attn(
         inp_pos,
         null,
         @intCast(base.n_rot),
-        @intFromEnum(base.rope_type),
+        @backingInt(base.rope_type),
         base.n_ctx_orig,
         base.freq_base,
         base.freq_scale,
@@ -669,7 +701,7 @@ fn build_layer_attn(
         inp_pos,
         null,
         @intCast(base.n_rot),
-        @intFromEnum(base.rope_type),
+        @backingInt(base.rope_type),
         base.n_ctx_orig,
         base.freq_base,
         base.freq_scale,
@@ -794,7 +826,8 @@ fn build_layer_attn_linear(
     base.cb(alpha_softplus, "a_softplus", il);
 
     const a_scale = layer.ssm_a orelse return BuildError.MissingTensor;
-    const gate = ggml.ggml_mul(ctx0, alpha_softplus, a_scale);
+    // Match `buildDeltaNet` input layout: [1, num_v_heads, n_seq_tokens, n_seqs].
+    const gate = ggml.ggml_reshape_4d(ctx0, ggml.ggml_mul(ctx0, alpha_softplus, a_scale), 1, num_v_heads, n_seq_tokens, n_seqs);
     base.cb(gate, "gate", il);
 
     const split_q: i64 = head_k_dim;
@@ -887,8 +920,8 @@ fn build_layer_attn_linear(
     );
     base.cb(conv_states, "conv_states", il);
 
-    var qkv_mixed = ctx0.concat(query_flat, key_flat, 0) catch unreachable;
-    qkv_mixed = ctx0.concat(qkv_mixed, value_flat, 0) catch unreachable;
+    var qkv_mixed = try ctx0.concat(query_flat, key_flat, 0);
+    qkv_mixed = try ctx0.concat(qkv_mixed, value_flat, 0);
     base.cb(qkv_mixed, "qkv_mixed", il);
 
     qkv_mixed = ggml.ggml_permute(ctx0, qkv_mixed, 1, 0, 2, 3);
@@ -903,7 +936,7 @@ fn build_layer_attn_linear(
     const conv_states_reshaped = ggml.ggml_reshape_3d(ctx0, conv_states, conv_kernel_size - 1, conv_channels, n_seqs);
     base.cb(conv_states_reshaped, "conv_states_reshaped", il);
 
-    const conv_input = ctx0.concat(conv_states_reshaped, qkv_mixed, 0) catch unreachable;
+    const conv_input = try ctx0.concat(conv_states_reshaped, qkv_mixed, 0);
     base.cb(conv_input, "conv_input", il);
 
     // Update convolution state cache
@@ -935,11 +968,14 @@ fn build_layer_attn_linear(
     );
     base.cb(state_update_target, "state_update_target", il);
 
-    base.gf.build_forward_expand(ggml.ggml_cpy(ctx0, last_conv_states_flat, state_update_target)) catch unreachable;
+    base.gf.build_forward_expand(ggml.ggml_cpy(ctx0, last_conv_states_flat, state_update_target)) catch |err| {
+        std.log.warn("qwen3next conv state build_forward_expand failed (layer {}): {}", .{ il, err });
+        return BuildError.InitFailed;
+    };
     base.cb(conv_states_all, "conv_states_updated", il);
 
     // Apply SSM convolution
-    var conv_output_proper = ctx0.ssm_conv(conv_input, conv_kernel) catch unreachable;
+    var conv_output_proper = try ctx0.ssm_conv(conv_input, conv_kernel);
     base.cb(conv_output_proper, "conv_output_raw", il);
 
     conv_output_proper = ggml.ggml_cont(ctx0, ggml.ggml_transpose(ctx0, conv_output_proper));
@@ -978,7 +1014,8 @@ fn build_layer_attn_linear(
     k_conv = try ctx0.cont_4d(k_conv, head_k_dim, num_k_heads, n_seq_tokens, n_seqs);
     v_conv = try ctx0.cont_4d(v_conv, head_v_dim, num_v_heads, n_seq_tokens, n_seqs);
 
-    const beta4 = try ctx0.cont_4d(b, num_v_heads, 1, n_seq_tokens, n_seqs);
+    // Match `buildDeltaNet` input layout: [1, num_v_heads, n_seq_tokens, n_seqs].
+    const beta4 = try ctx0.cont_4d(b, 1, num_v_heads, n_seq_tokens, n_seqs);
 
     var state = graph.build_rs_impl(
         base,
@@ -1003,8 +1040,8 @@ fn build_layer_attn_linear(
         const q_reshaped = ggml.ggml_reshape_3d(ctx0, q_conv, head_k_dim, 1, num_k_heads * n_seq_tokens * n_seqs);
         const k_reshaped = ggml.ggml_reshape_3d(ctx0, k_conv, head_k_dim, 1, num_k_heads * n_seq_tokens * n_seqs);
 
-        const q_repeated = ctx0.repeat_4d(q_reshaped, head_k_dim, repeat_factor, num_k_heads * n_seq_tokens * n_seqs, 1) catch unreachable;
-        const k_repeated = ctx0.repeat_4d(k_reshaped, head_k_dim, repeat_factor, num_k_heads * n_seq_tokens * n_seqs, 1) catch unreachable;
+        const q_repeated = try ctx0.repeat_4d(q_reshaped, head_k_dim, repeat_factor, num_k_heads * n_seq_tokens * n_seqs, 1);
+        const k_repeated = try ctx0.repeat_4d(k_reshaped, head_k_dim, repeat_factor, num_k_heads * n_seq_tokens * n_seqs, 1);
 
         q_conv = ggml.ggml_reshape_4d(ctx0, q_repeated, head_k_dim, num_k_heads * repeat_factor, n_seq_tokens, n_seqs);
         k_conv = ggml.ggml_reshape_4d(ctx0, k_repeated, head_k_dim, num_k_heads * repeat_factor, n_seq_tokens, n_seqs);
@@ -1043,7 +1080,10 @@ fn build_layer_attn_linear(
                 @as(usize, kv_head) * @as(usize, @intCast(hparams.n_embd_s())) * ssm_states_all.*.type_.type_size(),
             ),
         ),
-    ) catch unreachable;
+    ) catch |err| {
+        std.log.warn("qwen3next ssm state build_forward_expand failed (layer {}): {}", .{ il, err });
+        return BuildError.InitFailed;
+    };
 
     const attn_out_2d_final = ggml.ggml_cont_2d(ctx0, attn_out_final, head_v_dim, num_v_heads * n_seq_tokens * n_seqs);
     const z_2d = ggml.ggml_cont_2d(ctx0, z, head_v_dim, num_v_heads * n_seq_tokens * n_seqs);
@@ -1098,8 +1138,8 @@ fn build_layer_ffn(base: *llm_graph_context, model: *llama_model_repr, cur: *ggm
                 null,
                 null,
                 null,
-                @intFromEnum(llama.llm_ffn_op_type.LLM_FFN_SILU),
-                @intFromEnum(llama.llm_ffn_gate_type.LLM_FFN_PAR),
+                @backingInt(llama.llm_ffn_op_type.LLM_FFN_SILU),
+                @backingInt(llama.llm_ffn_gate_type.LLM_FFN_PAR),
                 il,
             );
             base.cb(ffn_shexp, "ffn_shexp", il);
@@ -1110,7 +1150,7 @@ fn build_layer_ffn(base: *llm_graph_context, model: *llama_model_repr, cur: *ggm
             shared_gate = try ctx0.sigmoid(shared_gate);
             base.cb(shared_gate, "shared_expert_gate_sigmoid", il);
 
-            shared_gate = ctx0.repeat(shared_gate, ffn_shexp) catch unreachable;
+            shared_gate = try ctx0.repeat(shared_gate, ffn_shexp);
             base.cb(shared_gate, "shared_expert_gate_broadcast", il);
 
             ffn_shexp = ggml.ggml_mul(ctx0, ffn_shexp, shared_gate);
@@ -1136,8 +1176,8 @@ fn build_layer_ffn(base: *llm_graph_context, model: *llama_model_repr, cur: *ggm
         null,
         null,
         null,
-        @intFromEnum(llama.llm_ffn_op_type.LLM_FFN_SILU),
-        @intFromEnum(llama.llm_ffn_gate_type.LLM_FFN_PAR),
+        @backingInt(llama.llm_ffn_op_type.LLM_FFN_SILU),
+        @backingInt(llama.llm_ffn_gate_type.LLM_FFN_PAR),
         il,
     );
 }
@@ -1171,11 +1211,17 @@ fn build_qwen3next_common(base: *llm_graph_context, model: *llama_model_repr) Bu
         ggml.ggml_new_tensor_2d(ctx0, ggml.ggml_type.F32, @intCast(base.ubatch.n_seq_tokens), @intCast(base.ubatch.n_seq_tokens)),
         1.0,
     );
-    const causal_mask = ctx0.tri(causal_fill, .LOWER) catch unreachable;
-    const identity = ggml.ggml_sub(ctx0, ctx0.tri(causal_fill, .LOWER_DIAG) catch unreachable, causal_mask);
+    const causal_mask = try ctx0.tri(causal_fill, .LOWER);
+    const identity = ggml.ggml_sub(ctx0, try ctx0.tri(causal_fill, .LOWER_DIAG), causal_mask);
 
-    base.gf.build_forward_expand(causal_mask) catch unreachable;
-    base.gf.build_forward_expand(identity) catch unreachable;
+    base.gf.build_forward_expand(causal_mask) catch |err| {
+        std.log.warn("qwen3next causal_mask build_forward_expand failed: {}", .{err});
+        return BuildError.InitFailed;
+    };
+    base.gf.build_forward_expand(identity) catch |err| {
+        std.log.warn("qwen3next identity build_forward_expand failed: {}", .{err});
+        return BuildError.InitFailed;
+    };
 
     var il: i64 = 0;
     while (il < base.n_layer) : (il += 1) {
@@ -1256,7 +1302,10 @@ fn build_qwen3next_common(base: *llm_graph_context, model: *llama_model_repr) Bu
     base.cb(cur, "result_output", -1);
     base.res.*.t_logits = cur;
 
-    base.gf.build_forward_expand(cur) catch unreachable;
+    base.gf.build_forward_expand(cur) catch |err| {
+        std.log.warn("qwen3next logits build_forward_expand failed: {}", .{err});
+        return BuildError.InitFailed;
+    };
 }
 
 pub const llm_build_qwen3next = struct {
@@ -1643,4 +1692,149 @@ test "qwen3next builder: recurrent decode block threads rs state into logits" {
     try std.testing.expect(tensorHasAncestorOp(res.t_logits, .CUMSUM, 64));
     try std.testing.expect(tensorHasAncestorOp(res.t_logits, .SOLVE_TRI, 64));
     try std.testing.expect(tensorHasAncestorOp(res.t_logits, .RMS_NORM, 64));
+}
+
+test "qwen3next builder: recurrent prefill threads multi-head gate and beta shapes" {
+    const allocator = std.testing.allocator;
+
+    const ggml_ctx = try ggml.ggml_init(allocator, .{ .mem_size = 32 * 1024 * 1024, .no_alloc = false, .pool_allocator = null });
+    defer ggml.ggml_free(ggml_ctx);
+
+    var cgraph = try ggml.ggml_cgraph.init(allocator, 4096);
+    defer cgraph.deinit(allocator);
+
+    var hparams = std.mem.zeroes(llama.llama_hparams);
+    hparams.n_layer = 1;
+    hparams.n_embd = 8;
+    hparams.n_head_arr[0] = 1;
+    hparams.n_head_kv_arr[0] = 1;
+    hparams.n_embd_head_k = 4;
+    hparams.n_embd_head_v = 4;
+    hparams.n_rot = 4;
+    hparams.f_norm_rms_eps = 1e-6;
+    hparams.f_norm_eps = 1e-5;
+    hparams.recurrent_layer_arr[0] = true;
+    hparams.ssm_d_conv = 2;
+    hparams.ssm_d_inner = 8;
+    hparams.ssm_d_state = 4;
+    hparams.ssm_n_group = 1;
+    hparams.ssm_dt_rank = 2;
+
+    var dummy_cb_user_data: ggml.ggml_cb_user_data_struct = undefined;
+    const cparams = llama.llama_cparams{
+        .n_ctx = 16,
+        .n_ctx_seq = 16,
+        .n_batch = 3,
+        .n_ubatch = 3,
+        .n_seq_max = 1,
+        .n_threads = 1,
+        .n_threads_batch = 1,
+        .rope_freq_base = 10000.0,
+        .rope_freq_scale = 1.0,
+        .n_ctx_orig_yarn = 0,
+        .yarn_ext_factor = 0.0,
+        .yarn_attn_factor = 0.0,
+        .yarn_beta_fast = 0.0,
+        .yarn_beta_slow = 0.0,
+        .embeddings = false,
+        .causal_attn = true,
+        .offload_kqv = false,
+        .flash_attn = false,
+        .no_perf = false,
+        .warmup = false,
+        .op_offload = false,
+        .kv_unified = false,
+        .pooling_type = .LLAMA_POOLING_TYPE_NONE,
+        .cb_eval = null,
+        .cb_eval_user_data = &dummy_cb_user_data,
+    };
+
+    var tokens = [_]i32{ 1, 2, 3 };
+    var pos = [_]i32{ 0, 1, 2 };
+    var ubatch = std.mem.zeroes(llama.llama_ubatch);
+    ubatch.n_tokens = 3;
+    ubatch.n_seq_tokens = 3;
+    ubatch.n_seqs = 1;
+    ubatch.token = &tokens[0];
+    ubatch.pos = &pos;
+
+    const vocab: i64 = 8;
+    const d_inner: i64 = @intCast(hparams.ssm_d_inner);
+    const head_k_dim: i64 = @intCast(hparams.ssm_d_state);
+    const num_k_heads: i64 = @intCast(hparams.ssm_n_group);
+    const num_v_heads: i64 = @intCast(hparams.ssm_dt_rank);
+    const head_v_dim: i64 = @divExact(d_inner, num_v_heads);
+    const qkvz_dim: i64 = 2 * head_k_dim + 2 * head_v_dim * @divExact(num_v_heads, num_k_heads);
+    const beta_alpha_dim: i64 = 2 * @divExact(num_v_heads, num_k_heads);
+    const conv_channels: i64 = d_inner + 2 * num_k_heads * head_k_dim;
+    const ff: i64 = 12;
+
+    var layer = std.mem.zeroes(llama.llama_layer_struct);
+    layer.attn_norm = ggml.ggml_new_tensor_1d(ggml_ctx, .F32, @intCast(hparams.n_embd));
+    layer.attn_post_norm = ggml.ggml_new_tensor_1d(ggml_ctx, .F32, @intCast(hparams.n_embd));
+    layer.ssm_in = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, @intCast(hparams.n_embd), qkvz_dim * num_k_heads);
+    layer.ssm_beta_alpha = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, @intCast(hparams.n_embd), beta_alpha_dim * num_k_heads);
+    layer.ssm_dt = ggml.ggml_new_tensor_1d(ggml_ctx, .F32, num_v_heads);
+    layer.ssm_a = ggml.ggml_new_tensor_1d(ggml_ctx, .F32, num_v_heads);
+    layer.ssm_conv1d = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, @intCast(hparams.ssm_d_conv), conv_channels);
+    layer.ssm_norm = ggml.ggml_new_tensor_1d(ggml_ctx, .F32, head_v_dim);
+    layer.ssm_out = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, head_v_dim * num_v_heads, @intCast(hparams.n_embd));
+    layer.ffn_up = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, @intCast(hparams.n_embd), ff);
+    layer.ffn_gate = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, @intCast(hparams.n_embd), ff);
+    layer.ffn_down = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, ff, @intCast(hparams.n_embd));
+
+    var layers = [_]llama.llama_layer_struct{layer};
+    var model: llama_model_repr = undefined;
+    model.arch = .LLM_ARCH_QWEN3NEXT;
+    model.type = 0;
+    model.name = null;
+    model.tok_embd = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, @intCast(hparams.n_embd), vocab);
+    model.type_embd = null;
+    model.pos_embd = null;
+    model.tok_norm = null;
+    model.tok_norm_b = null;
+    model.output_norm = ggml.ggml_new_tensor_1d(ggml_ctx, .F32, @intCast(hparams.n_embd));
+    model.output_norm_b = null;
+    model.layers = &layers;
+    model.output_b = null;
+    model.output_norm_enc = null;
+    model.output = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, @intCast(hparams.n_embd), vocab);
+
+    var rs_cache = try llama.recurrent_cache.RecurrentCache.init(allocator, ggml_ctx, &hparams, 1, 1);
+    defer rs_cache.deinit(allocator);
+    var mem_ctx = llama.llama_memory_context_i_struct{ .kind = .hybrid, .kv = null, .rs = @ptrCast(&rs_cache) };
+    var res = llama.llm_graph_result{
+        .t_tokens = null,
+        .t_pos = null,
+        .t_rs_copy = null,
+        .t_logits = null,
+        .t_embd = null,
+        .t_embd_pooled = null,
+        .t_attn_scale = null,
+        .gf = &cgraph,
+        .ctx = ggml_ctx,
+        .inputs = null,
+        .max_nodes = 4096,
+    };
+
+    const params = llm_graph_params{
+        .arch = model.arch,
+        .hparams = hparams,
+        .cparams = cparams,
+        .ubatch = ubatch,
+        .gtype = .LLM_GRAPH_TYPE_DEFAULT,
+        .sched = undefined,
+        .backend_cpu = undefined,
+        .cvec = null,
+        .loras = null,
+        .mctx = @ptrCast(&mem_ctx),
+        .cross = null,
+        .n_outputs = 0,
+        .cb = null,
+        .res = &res,
+    };
+
+    try llm_build_qwen3next.init(&model, params);
+    try std.testing.expect(res.t_logits != null);
+    try std.testing.expectEqual(@as(i64, 3), res.t_logits.?.dims[1]);
 }

@@ -449,8 +449,11 @@ fn buildSpecialTokenList(allocator: std.mem.Allocator, token_to_id: *const std.S
         "<｜Assistant｜>",
         "<｜User｜>",
         "<|im_start|>",
+        "</think>",
+        "<think>",
         "<|im_end|>",
     };
+        "<|endoftext|>",
 
     var list = std.ArrayList(SpecialToken).empty;
     errdefer list.deinit(allocator);

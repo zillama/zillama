@@ -1,4 +1,3 @@
-// Ported from vendor/llama.cpp/src/models/gemma3n-iswa.cpp: `llm_build_gemma3n_iswa`
 // Refactor: moved `llm_build_gemma3n_iswa` from `src/models/gemma3n.zig` -> `src/models/arch/transformer/gemma3n.zig`
 // Reason: group graph builders by architecture type (transformer/moe/ssm).
 // Diff: updated import paths only.
@@ -31,7 +30,7 @@ pub const llm_build_gemma3n_iswa = struct {
     n_altup: i64,
     i_altup_act: i32,
 
-    // Ported constants from vendor/llama.cpp/src/models/models.h: `llm_build_gemma3n_iswa`
+    // Ported constants from vendor/llama.cpp/src/models/gemma3n.cpp: `llama_model_gemma3n::graph`
     n_layer_sparsity: i32 = 10,
     f_sparsity_std_mul: f32 = 1.6448533535003662,
 
@@ -187,7 +186,7 @@ pub const llm_build_gemma3n_iswa = struct {
 
         // Permute so dim0 matches `all_coefs` (n_altup) for ggml_mul_mat.
         // cur: [n_embd, n_tokens, n_altup] -> [n_altup, n_embd, n_tokens]
-        const cur_permuted = ggml.ggml_cont(ctx0, ggml.ggml_permute(ctx0, cur, 2, 0, 1, 3));
+        const cur_permuted = ggml.ggml_cont(ctx0, ggml.ggml_permute(ctx0, cur, 1, 2, 0, 3));
         var predictions = ggml.ggml_mul_mat(ctx0, cur_permuted, all_coefs); // [n_embd, n_altup, n_tokens]
 
         predictions = ggml.ggml_cont(ctx0, ggml.ggml_permute(ctx0, predictions, 0, 2, 1, 3));
@@ -333,7 +332,7 @@ pub const llm_build_gemma3n_iswa = struct {
                     hparams.f_norm_eps,
                     hparams.f_norm_rms_eps,
                 );
-                Vcur = ctx0.rms_norm(Vcur, hparams.f_norm_rms_eps) catch unreachable;
+                Vcur = try ctx0.rms_norm(Vcur, hparams.f_norm_rms_eps);
 
                 self.base.cb(Qcur, "Qcur_normed", il_i);
                 self.base.cb(Kcur, "Kcur_normed", il_i);
@@ -625,7 +624,10 @@ pub const llm_build_gemma3n_iswa = struct {
         self.base.cb(cur, "result_output", -1);
         self.base.res.*.t_logits = cur;
 
-        self.base.gf.build_forward_expand(cur) catch return BuildError.InitFailed;
+        self.base.gf.build_forward_expand(cur) catch |err| {
+            std.log.warn("gemma3n build_forward_expand failed: {}", .{err});
+            return BuildError.InitFailed;
+        };
     }
 
     pub fn init(model: llama_model, params: llm_graph_params) !llm_build_gemma3n_iswa {
