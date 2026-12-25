@@ -90,6 +90,47 @@ pub const llama_layer_nextn_struct = struct {
     hnorm: ?*ggml.ggml_tensor,
     shared_head_head: ?*ggml.ggml_tensor,
     shared_head_norm: ?*ggml.ggml_tensor,
+    hc_head_norm: ?*ggml.ggml_tensor,
+    hc_head_down: ?*ggml.ggml_tensor,
+    hc_head_up: ?*ggml.ggml_tensor,
+};
+
+// These remain optional pointers because dense, recurrent, PLE, and MTP layers
+// use different subsets. All tensors are owned by the model's GGML context.
+pub const llama_layer_qwen4exp_struct = struct {
+    hc_attn_norm: ?*ggml.ggml_tensor,
+    hc_attn_down: ?*ggml.ggml_tensor,
+    hc_attn_up: ?*ggml.ggml_tensor,
+    hc_attn_inject: ?*ggml.ggml_tensor,
+    hc_attn_down_inject: ?*ggml.ggml_tensor,
+    hc_ffn_norm: ?*ggml.ggml_tensor,
+    hc_ffn_down: ?*ggml.ggml_tensor,
+    hc_ffn_up: ?*ggml.ggml_tensor,
+    hc_ffn_inject: ?*ggml.ggml_tensor,
+    hc_ffn_down_inject: ?*ggml.ggml_tensor,
+    wqkv_z: ?*ggml.ggml_tensor,
+    wqkv_gate: ?*ggml.ggml_tensor,
+    ssm_beta_alpha_cat: ?*ggml.ggml_tensor,
+    ssm_beta: ?*ggml.ggml_tensor,
+    ssm_alpha: ?*ggml.ggml_tensor,
+    index_q_proj: ?*ggml.ggml_tensor,
+    index_k_proj: ?*ggml.ggml_tensor,
+    index_q_norm: ?*ggml.ggml_tensor,
+    index_k_norm: ?*ggml.ggml_tensor,
+    ple_key: ?*ggml.ggml_tensor,
+    ple_value: ?*ggml.ggml_tensor,
+    ple_norm_key: ?*ggml.ggml_tensor,
+    ple_norm_query: ?*ggml.ggml_tensor,
+    ple_norm_conv: ?*ggml.ggml_tensor,
+    ple_conv1d: ?*ggml.ggml_tensor,
+};
+
+// Pointer lifetime is the owning `LoadedGgufModel` / GGML context lifetime.
+pub const llama_model_qwen4exp_struct = struct {
+    hc_head_norm: ?*ggml.ggml_tensor,
+    hc_head_down: ?*ggml.ggml_tensor,
+    hc_head_up: ?*ggml.ggml_tensor,
+    per_layer_tok_embd_scale: ?*ggml.ggml_tensor,
 };
 
 pub const llama_layer_struct = struct {
@@ -114,7 +155,6 @@ pub const llama_layer_struct = struct {
     ssm_norm: ?*ggml.ggml_tensor,
     ssm_dt_norm: ?*ggml.ggml_tensor,
     ssm_b_norm: ?*ggml.ggml_tensor,
-    // Ported from vendor/llama.cpp/src/llama-model.h: ssm_c_norm
     ssm_c_norm: ?*ggml.ggml_tensor,
 
     // attention
@@ -309,6 +349,48 @@ pub const llama_layer_struct = struct {
     shortconv: llama_layer_shortconv_struct,
 
     nextn: llama_layer_nextn_struct,
+
+    qwen4exp: llama_layer_qwen4exp_struct,
+};
+
+pub const llama_qwen4exp_hparams = struct {
+    n_layer_all: u32 = 0,
+    n_ff_exp_arr: [LLAMA_MAX_LAYERS]u32 = @splat(0),
+    dsv4_hc_mult: u32 = 0,
+    hc_low_rank: u32 = 0,
+    n_embd_out_impl: u32 = 0,
+    indexer_n_head: u32 = 0,
+    indexer_head_size: u32 = 0,
+    indexer_top_k: u32 = 0,
+    indexer_kpool: u32 = 0,
+    indexer_kpool_row: u32 = 0,
+    indexer_kpool_by_order: bool = false,
+    indexer_kpool_select_tail: bool = false,
+    dsv4_compress_ratios: [LLAMA_MAX_LAYERS]u32 = @splat(0),
+    is_recurrent_arr: [LLAMA_MAX_LAYERS]bool = @splat(false),
+    is_ple_arr: [LLAMA_MAX_LAYERS]bool = @splat(false),
+    ple_n_heads: u32 = 0,
+    ple_ngram_size: u32 = 0,
+    ple_heads_per_ngram: u32 = 0,
+    ple_conv_kernel: u32 = 0,
+    ple_eos_token_id: u32 = 0,
+    ple_image_token_id: u32 = 0,
+    ple_head_dim: u32 = 0,
+    n_embd_per_layer: u32 = 0,
+    // Hash multipliers are 64-bit; truncation changes PLE token-row selection.
+    ple_layer_multipliers: [8]u64 = @splat(0),
+    ple_head_offsets: [64]u32 = @splat(0),
+    ple_head_vocab_sizes: [64]u32 = @splat(0),
+
+    pub fn isRecurrent(self: *const llama_qwen4exp_hparams, il: u32) bool {
+        std.debug.assert(il < self.n_layer_all);
+        return self.is_recurrent_arr[il];
+    }
+
+    pub fn isPle(self: *const llama_qwen4exp_hparams, il: u32) bool {
+        std.debug.assert(il < self.n_layer_all);
+        return self.is_ple_arr[il];
+    }
 };
 
 // Zig-side mirror of `struct llama_ubatch` from upstream C++.
@@ -401,6 +483,8 @@ pub const llama_model_repr = struct {
     per_layer_model_proj: ?*ggml.ggml_tensor,
     per_layer_proj_norm: ?*ggml.ggml_tensor,
 
+    qwen4exp: llama_model_qwen4exp_struct,
+
     // Layers: upstream uses std::vector<llama_layer>. For Zig usage we
     // expose a slice view that must be explicitly populated by copying
     // or constructing from C++ using accessor functions. This is NOT a
@@ -433,8 +517,6 @@ pub const llama_model_repr = struct {
     t_load_us: i64,
     t_start_us: i64,
 
-    // Ported from vendor/llama.cpp/src/llama-model.cpp: `llama_model::get_rope_factors`
-    //
     // Ownership/Lifetime: returned tensor pointer is non-owning and is valid as
     // long as the model's layer tensors remain alive.
     pub fn get_rope_factors(self: *const llama_model_repr, hparams: *const llama_hparams, cparams: *const llama_cparams, il: c_int) ?*ggml.ggml_tensor {
@@ -450,9 +532,6 @@ pub const llama_model_repr = struct {
         return layer.rope_short;
     }
 
-    // Ported from vendor/llama.cpp/src/llama-model.cpp:
-    // - `float llama_model::get_rope_freq_base (const llama_cparams & cparams, int il) const`
-    // - `float llama_model::get_rope_freq_scale(const llama_cparams & cparams, int il) const`
     pub fn get_rope_freq_base(self: *const llama_model_repr, hparams: *const llama_hparams, cparams: *const llama_cparams, il: c_int) f32 {
         _ = self;
         const ilu: u32 = @intCast(il);
@@ -493,7 +572,6 @@ pub const llama_adapter_lora = struct {
 pub const llama_adapter_loras = std.AutoHashMap(*llama_adapter_lora, f32); // adapter ptr -> scale
 
 pub const llama_adapter_cvec = struct {
-    // Ported from vendor/llama.cpp/src/llama-adapter.h: `struct llama_adapter_cvec`
     // Ownership: `tensors` entries are non-owning `ggml_tensor*` pointers.
     layer_start: i32,
     layer_end: i32,
@@ -587,7 +665,6 @@ pub fn llama_adapter_cvec_deinit(self: *llama_adapter_cvec) void {
     self.ctxs.deinit(self.allocator);
 }
 
-// Ported from vendor/llama.cpp/src/llama-memory.h: `struct llama_memory_context_i`
 // Note: vendor uses a C++ vtable interface; we pass a tagged POD context to Zig builders.
 pub const llama_memory_context_kind = enum(u32) {
     none = 0,
@@ -595,7 +672,6 @@ pub const llama_memory_context_kind = enum(u32) {
     hybrid = 2,
 };
 
-// Ported from vendor/llama.cpp/src/llama-memory.h: `struct llama_memory_context_i`
 // Refactor: replace vendor C++ interface pointer with a Zig POD tag+payload
 // Reason: Zig graph builders need to access KV/RS caches without vtables/RTTI
 // Diff: vendor `llama_memory_context_i*` -> Zig `llama_memory_context_i_struct{kind, kv, rs}`
@@ -642,6 +718,7 @@ pub const llm_graph_type = enum(c_int) {
     LLM_GRAPH_TYPE_DEFAULT = 0,
     LLM_GRAPH_TYPE_ENCODER = 1,
     LLM_GRAPH_TYPE_DECODER = 2,
+    LLM_GRAPH_TYPE_DECODER_MTP = 3,
 };
 
 pub const llama_hparams = struct {
@@ -780,6 +857,8 @@ pub const llama_hparams = struct {
 
     n_deepstack_layers: u32,
 
+    qwen4exp: llama_qwen4exp_hparams,
+
     dec_start_token_id: i32,
     dec_n_layer: u32,
 
@@ -787,12 +866,6 @@ pub const llama_hparams = struct {
     rope_type: llama_rope_type,
     rope_scaling_type_train: llama_rope_scaling_type,
 
-    // Ported from vendor/llama.cpp/src/llama-hparams.cpp:
-    // - `bool llama_hparams::is_swa(uint32_t il) const`
-    // - `bool llama_hparams::has_kv(uint32_t il) const`
-    // - `uint32_t llama_hparams::n_embd_r() const`
-    // - `uint32_t llama_hparams::n_embd_s() const`
-    // - `bool llama_hparams::is_recurrent(uint32_t il) const`
     pub fn is_swa(self: *const llama_hparams, il: u32) bool {
         std.debug.assert(il < self.n_layer);
         return self.swa_layers[il];
@@ -900,9 +973,11 @@ pub const llama_rope_type = enum(c_int) {
     LLAMA_ROPE_TYPE_NONE = -1,
     LLAMA_ROPE_TYPE_NORM = 0,
     LLAMA_ROPE_TYPE_NEOX = 2,
-    LLAMA_ROPE_TYPE_MROPE = 3,
-    LLAMA_ROPE_TYPE_IMROPE = 4,
-    LLAMA_ROPE_TYPE_VISION = 5,
+    // These values are passed straight through to ggml rope op_params[2],
+    // so they must match vendor ggml_rope_type bitmask values.
+    LLAMA_ROPE_TYPE_MROPE = 8,
+    LLAMA_ROPE_TYPE_IMROPE = 40,
+    LLAMA_ROPE_TYPE_VISION = 24,
 };
 
 pub const llm_norm_type = enum { LLM_NORM, LLM_NORM_RMS, LLM_NORM_GROUP };
@@ -944,6 +1019,7 @@ pub const models = struct {
     pub const qwen2moe = @import("models/arch/moe/qwen2moe.zig");
     pub const qwen3 = @import("models/arch/transformer/qwen3.zig");
     pub const qwen3next = @import("models/arch/transformer/qwen3next.zig");
+    pub const qwen4exp = @import("models/arch/transformer/qwen4exp.zig");
     pub const qwen3moe = @import("models/arch/moe/qwen3moe.zig");
     pub const qwen = @import("models/arch/transformer/qwen.zig");
     pub const baichuan = @import("models/arch/transformer/baichuan.zig");
@@ -1166,6 +1242,9 @@ pub fn llama_model_build_graph(model: llama_model, params: llm_graph_params) lla
         .LLM_ARCH_QWEN3NEXT => {
             _ = models.qwen3next.llm_build_qwen3next.init(m, params) catch return error.InitFailed;
         },
+        .LLM_ARCH_QWEN4EXP => {
+            _ = models.qwen4exp.llm_build_qwen4exp.init(m, params) catch return error.InitFailed;
+        },
         // .LLM_ARCH_PLM => {
         //     _ = models.plm.llm_build_plm.init(m, params) catch return error.InitFailed;
         // },
@@ -1264,6 +1343,7 @@ test "llama_model_build_graph: supported arches are handled (not UnsupportedArch
         .LLM_ARCH_OLMOE,
         .LLM_ARCH_DBRX,
         // Mamba (SSM) architectures WIP - need tensor API alignment
+        .LLM_ARCH_QWEN4EXP,
         // .LLM_ARCH_MAMBA,
         // .LLM_ARCH_MAMBA2,
     };
@@ -1357,3 +1437,4 @@ comptime {
     _ = models.qwen3moe.llm_build_qwen3moe;
     _ = models.afmoe;
 }
+    _ = models.qwen4exp.llm_build_qwen4exp;

@@ -64,7 +64,9 @@ pub fn main(init: std.process.Init) !void {
 
     if (args.len >= 2 and std.mem.eql(u8, argSlice(args[1]), "load")) {
         const model_path = try parseFlagValue(args, "--model");
-        try cmdLoad(allocator, model_path);
+        const shards = try parseShardFlags(allocator, args);
+        defer if (shards.len != 0) allocator.free(shards);
+        try cmdLoad(allocator, model_path, shards);
         return;
     }
 
@@ -84,6 +86,8 @@ pub fn main(init: std.process.Init) !void {
         const seed = parseFlagU64Optional(args, "--seed") orelse 0;
 
         const temp = parseFlagF32Optional(args, "--temp") orelse 0.8;
+        const shards = try parseShardFlags(allocator, args);
+        defer if (shards.len != 0) allocator.free(shards);
         const top_p = parseFlagF32Optional(args, "--top-p") orelse 0.95;
 
         const n_ctx_flag = parseFlagU32Optional(args, "--n-ctx");
@@ -120,6 +124,7 @@ pub fn main(init: std.process.Init) !void {
             .top_p = top_p,
             .seed = seed,
             .prefill_max_tokens = prefill_max_tokens,
+            .shards = shards,
             .dump_tokens = dump_tokens,
             .verbose = verbose,
         });
@@ -293,6 +298,7 @@ fn printHelp(exe: []const u8) void {
             "  --top-p <f>            Top-p sampling (default 0.95)\n" ++
             "  --seed <u64>           RNG seed (default 0)\n" ++
             "  --prefill-max-tokens <n>  Prompt prefill chunk size (default 512; env: ZILLAMA_PREFILL_MAX_TOKENS)\n" ++
+            "  --ple, --shard <paths> Extra GGUF shards, comma-separated; repeatable\n" ++
             "  --dump-tokens          Debug: print prompt/generated token IDs\n" ++
             "  --verbose              Print an Ollama-like timing summary\n" ++
             "  --vulkan-autotune      Enable Vulkan autotune (env: GGML_VK_AUTOTUNE=1)\n" ++
@@ -325,12 +331,49 @@ fn hasFlag(args: []const [:0]const u8, flag: []const u8) bool {
     for (args[1..]) |arg| {
         if (std.mem.eql(u8, argSlice(arg), flag)) return true;
     }
+fn parseShardFlags(allocator: std.mem.Allocator, args: []const [:0]const u8) ![][]const u8 {
+    var paths: std.ArrayList([]const u8) = .empty;
+    errdefer paths.deinit(allocator);
+
+    var i: usize = 1;
+    while (i < args.len) {
+        const flag = argSlice(args[i]);
+        if (std.mem.eql(u8, flag, "--ple") or std.mem.eql(u8, flag, "--shard")) {
+            if (i + 1 >= args.len) return error.MissingArgument;
+            var values = std.mem.splitScalar(u8, argSlice(args[i + 1]), ',');
+            while (values.next()) |path| {
+                if (path.len == 0) return error.InvalidShardPath;
+                try paths.append(allocator, path);
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+
+    return paths.toOwnedSlice(allocator);
+}
+
     return false;
 }
 
 fn parseFlagU32Optional(args: []const [:0]const u8, flag: []const u8) ?u32 {
     const s = parseFlagValueOptional(args, flag) orelse return null;
     return std.fmt.parseInt(u32, s, 10) catch null;
+}
+
+test "cli shard flags accept --ple and --shard aliases repeatedly" {
+    const allocator = std.testing.allocator;
+    const args = [_][:0]const u8{
+        "zillama", "cli", "--model", "model.gguf", "--ple", "second.gguf,third.gguf", "--shard", "fourth.gguf",
+    };
+
+    const paths = try parseShardFlags(allocator, &args);
+    defer allocator.free(paths);
+    try std.testing.expectEqual(@as(usize, 3), paths.len);
+    try std.testing.expectEqualStrings("second.gguf", paths[0]);
+    try std.testing.expectEqualStrings("third.gguf", paths[1]);
+    try std.testing.expectEqualStrings("fourth.gguf", paths[2]);
 }
 
 fn parseFlagU64Optional(args: []const [:0]const u8, flag: []const u8) ?u64 {
@@ -391,8 +434,8 @@ fn cmdGgufInspect(allocator: std.mem.Allocator, model_path: []const u8) !void {
     }
 }
 
-fn cmdLoad(allocator: std.mem.Allocator, model_path: []const u8) !void {
-    var loaded = try model_loader_gguf.load(allocator, model_path);
+fn cmdLoad(allocator: std.mem.Allocator, model_path: []const u8, shard_paths: []const []const u8) !void {
+    var loaded = try model_loader_gguf.loadWithShards(allocator, model_path, shard_paths);
     defer loaded.deinit();
 
     const arch_str = loaded.gguf_ctx.kvGetString("general.architecture") catch "<unknown>";

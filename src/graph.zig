@@ -1,4 +1,3 @@
-// Ported from vendor/llama.cpp/src/llama-graph.cpp: `llm_graph_context` methods
 // This module provides graph-building helpers for LLM inference pipelines.
 
 const ggml = @import("ggml");
@@ -31,7 +30,6 @@ const kv_cache_guard_log = struct {
     var warned_invalid_layout: bool = false;
 };
 
-// Ported from vendor/llama.cpp/src/llama-graph.cpp: `llm_graph_context::build_norm`
 pub fn build_norm_impl(
     ctx0: *ggml.ggml_context,
     cur: *ggml.ggml_tensor,
@@ -118,8 +116,6 @@ pub fn build_inp_pos_impl(gctx: *llm_graph_context) *ggml.ggml_tensor {
     return pos;
 }
 
-// Ported from vendor/llama.cpp/src/llama-graph.cpp: `llm_graph_context::build_inp_attn_scale`
-//
 // Creates an optional 1x1xN (broadcastable) input tensor holding per-token
 // attention temperature scaling factors.
 pub fn build_inp_attn_scale_impl(gctx: *llm_graph_context) ?*ggml.ggml_tensor {
@@ -162,8 +158,6 @@ pub fn build_inp_out_ids_impl(gctx: *llm_graph_context) ?*ggml.ggml_tensor {
     return out_ids;
 }
 
-// Ported from vendor/llama.cpp/src/llama-graph.cpp: `build_rs_inp_impl` (RS graph input).
-//
 // Creates an input tensor `s_copy` (I32 [n_rs]) and cached views into it.
 // The runtime is expected to populate `s_copy` with row indices to select from
 // the RS state cache.
@@ -191,7 +185,6 @@ pub fn build_inp_rs_impl(
     };
 }
 
-// Ported from vendor/llama.cpp/src/llama-graph.cpp: `llm_graph_context::build_rs`.
 pub fn build_rs_impl(
     gctx: *llm_graph_context,
     s: *ggml.ggml_tensor,
@@ -596,9 +589,9 @@ pub fn build_ffn_impl(
     // - For non-gated FFNs, apply activation to the up branch.
     var hidden: *ggml.ggml_tensor = up_out;
 
-    const op_is_silu = type_op == @as(i32, @intFromEnum(llm_ffn_op_type.LLM_FFN_SILU));
-    const op_is_gelu = type_op == @as(i32, @intFromEnum(llm_ffn_op_type.LLM_FFN_GELU));
-    const gate_is_par = type_gate == @as(i32, @intFromEnum(llm_ffn_gate_type.LLM_FFN_PAR));
+    const op_is_silu = type_op == @as(i32, @backingInt(llm_ffn_op_type.LLM_FFN_SILU));
+    const op_is_gelu = type_op == @as(i32, @backingInt(llm_ffn_op_type.LLM_FFN_GELU));
+    const gate_is_par = type_gate == @as(i32, @backingInt(llm_ffn_gate_type.LLM_FFN_PAR));
 
     if (gate_out) |g_raw| {
         var g = g_raw;
@@ -616,7 +609,7 @@ pub fn build_ffn_impl(
             hidden = ctx0.silu(hidden) catch unreachable;
         } else if (op_is_gelu) {
             hidden = ctx0.gelu(hidden) catch unreachable;
-        } else if (type_op == @as(i32, @intFromEnum(llm_ffn_op_type.LLM_FFN_SWIGLU))) {
+        } else if (type_op == @as(i32, @backingInt(llm_ffn_op_type.LLM_FFN_SWIGLU))) {
             // Vendor behavior: for SWIGLU without an explicit gate tensor, `up_out`
             // is expected to be a concatenation of two equal halves along dim0.
             // ggml_swiglu performs: silu(a0) * a1.
@@ -657,8 +650,6 @@ pub fn build_ffn_impl(
     return out;
 }
 
-// Ported from vendor/llama.cpp/src/llama-graph.cpp: `llm_graph_context::build_moe_ffn`
-//
 // Note: this is currently a minimal implementation intended to support Qwen3MoE
 // (softmax router + top-k selection + weighted expert FFN). Architectures that
 // rely on expert-group masking, llama4 weight-before-FFN, or special gating
@@ -704,7 +695,6 @@ pub fn build_moe_ffn_impl(
 
     // Expert-group masking (DeepSeek-style): select top n_group_used groups then
     // mask out other groups by setting their logits to -inf.
-    // Ported from vendor/llama.cpp/src/llama-graph.cpp: `llm_graph_context::build_moe_ffn`
     if (gctx.hparams.n_expert_groups > 1 and n_tokens > 0) {
         const n_groups: i64 = @intCast(gctx.hparams.n_expert_groups);
         const n_group_used: i64 = @intCast(gctx.hparams.n_group_used);
@@ -937,9 +927,21 @@ pub const llm_graph_input_i = *llm_graph_input_i_struct;
 
 pub const llm_graph_result = struct {
     t_tokens: ?*ggml.ggml_tensor,
-    // Ported from vendor/llama.cpp/src/llama-graph.cpp: position input tensor (used for RoPE).
     t_pos: ?*ggml.ggml_tensor = null,
-    // Ported from vendor/llama.cpp/src/llama-graph.cpp: recurrent state copy indices (I32 [n_rs]).
+    // Separate from `t_pos`, which cache indexing treats as one position per token.
+    t_rope_pos: ?*ggml.ggml_tensor = null,
+    // Refactor: host-side PLE row gather uploads F32 [ple_head_dim * ple_n_heads, n_tokens].
+    // This keeps very large external PLE tables out of Vulkan storage buffers.
+    t_ple_embd: ?*ggml.ggml_tensor = null,
+    t_qsa_pool_idxs: ?*ggml.ggml_tensor = null,
+    t_qsa_pool_mask: ?*ggml.ggml_tensor = null,
+    t_qsa_tail_idxs: ?*ggml.ggml_tensor = null,
+    t_qsa_pool_pos: ?*ggml.ggml_tensor = null,
+    // Borrowed graph output; valid until the owning GGML context is freed.
+    t_h_nextn: ?*ggml.ggml_tensor = null,
+    t_mtp_hidden: ?*ggml.ggml_tensor = null,
+    t_mtp_embd: ?*ggml.ggml_tensor = null,
+    // Recurrent state copy indices (I32 [n_rs]).
     t_rs_copy: ?*ggml.ggml_tensor = null,
     t_logits: ?*ggml.ggml_tensor,
     t_embd: ?*ggml.ggml_tensor,
@@ -1405,8 +1407,8 @@ test "graph: grouped-head decode block threads cache-backed attention into ffn a
         null,
         null,
         null,
-        @intFromEnum(llm_ffn_op_type.LLM_FFN_SILU),
-        @intFromEnum(llm_ffn_gate_type.LLM_FFN_PAR),
+        @backingInt(llm_ffn_op_type.LLM_FFN_SILU),
+        @backingInt(llm_ffn_gate_type.LLM_FFN_PAR),
         0,
     );
     const layer_out = ggml.ggml_add(ggml_ctx, ffn_out, ffn_inp);
@@ -1448,7 +1450,7 @@ test "graph: grouped-head decode block threads cache-backed attention into ffn a
             .MUL_MAT => mul_mat_count += 1,
             .RMS_NORM => rms_norm_count += 1,
             .ADD => add_count += 1,
-            .UNARY => if (t.*.op_params[0] == @intFromEnum(ggml.ggml_unary_op.SILU)) {
+            .UNARY => if (t.*.op_params[0] == @backingInt(ggml.ggml_unary_op.SILU)) {
                 silu_count += 1;
             },
             .MUL => mul_count += 1,

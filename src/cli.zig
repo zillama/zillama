@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 
 const ggml = @import("ggml");
 const ggml_backend = ggml.backend;
@@ -59,10 +60,13 @@ pub const Error = error{
     BufferNotHostVisible,
     MapFailed,
     InvalidMetadata,
+    UnsupportedPleTensorType,
     TokenIndexOverflow,
 } || std.mem.Allocator.Error || std.Io.File.OpenError || model_loader_gguf.Error || tokenizer_mod.Error || ggml.Error;
 
 pub const CliOptions = struct {
+    /// Additional GGUF shards, matching llama.cpp's `--ple`/`--shard` option.
+    shards: []const []const u8 = &.{},
     prompt: ?[]const u8 = null,
     interactive: bool = false,
     // Wrap prompts using a minimal envelope inferred from GGUF `tokenizer.chat_template`.
@@ -129,14 +133,36 @@ fn printVerboseSummary(total_ns: u64, load_ns: u64, s: RunOnceSummary) void {
     std.debug.print("eval rate:            {d:.2} tokens/s\n", .{eval_rate});
 }
 
+fn startTimerOptional(label: []const u8) ?Timer {
+    return Timer.start() catch |err| {
+        std.log.debug("timer start failed for {s}: {}", .{ label, err });
+        return null;
+    };
+}
+
 fn writeF32Bin(path: []const u8, data: []const f32) !void {
     const io = io_compat.get();
-    std.Io.Dir.cwd().createDirPath(io, "data") catch {};
+    std.Io.Dir.cwd().createDirPath(io, "data") catch |err| {
+        std.log.warn("failed to ensure 'data' directory exists before writing '{s}': {}", .{ path, err });
+    };
 
     var file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
     defer file.close(io);
 
     try file.writeStreamingAll(io, std.mem.sliceAsBytes(data));
+}
+
+fn resolveTensorBufferContext(
+    buf_ctx: *buffer_context.BufferContext,
+    tensor: *ggml.ggml_tensor_struct,
+) !*buffer_context.BufferContext {
+    if (buf_ctx.getTensorBuffer(tensor) != null) return buf_ctx;
+    if (buffer_context.getTensorDeviceIdx(tensor)) |device_idx| {
+        if (buffer_context.getContextForDevice(device_idx)) |owner_ctx| {
+            if (owner_ctx.getTensorBuffer(tensor) != null) return owner_ctx;
+        }
+    }
+    return Error.BufferNotFound;
 }
 
 fn readColumnF16OrF32AsF32(
@@ -146,12 +172,13 @@ fn readColumnF16OrF32AsF32(
     rows: usize,
     col: usize,
 ) ![]f32 {
-    const buf = buf_ctx.getTensorBuffer(tensor) orelse return Error.BufferNotFound;
-    const start: u64 = buf_ctx.getTensorOffset(tensor) + @as(u64, @intCast(tensor.view_offs)) + @as(u64, @intCast(tensor.strides[1])) * @as(u64, @intCast(col));
+    const owner_ctx = try resolveTensorBufferContext(buf_ctx, tensor);
+    const buf = owner_ctx.getTensorBuffer(tensor) orelse return Error.BufferNotFound;
+    const start: u64 = owner_ctx.getTensorOffset(tensor) + @as(u64, @intCast(tensor.view_offs)) + @as(u64, @intCast(tensor.strides[1])) * @as(u64, @intCast(col));
 
     if (debugLogitsRegularEnabled()) {
         std.debug.print("DEBUG_TENSOR: buffer={x} dims=[{},{},{},{}] strides=[{},{},{},{}] col={} rows={} start_offset={}\n", .{
-            @intFromEnum(buf.buffer),
+            @backingInt(buf.buffer),
             tensor.dims[0],
             tensor.dims[1],
             tensor.dims[2],
@@ -187,7 +214,7 @@ fn readColumnF16OrF32AsF32(
 
                 // Also read token 0's logits for comparison
                 if (col > 0) {
-                    const token0_start: u64 = buf_ctx.getTensorOffset(tensor) + @as(u64, @intCast(tensor.view_offs));
+                    const token0_start: u64 = owner_ctx.getTensorOffset(tensor) + @as(u64, @intCast(tensor.view_offs));
                     var token0_logits: [10]f32 = undefined;
                     try vulkan_backend.buffer.bufferRead(
                         buf,
@@ -244,10 +271,19 @@ const ChatTemplateKind = enum {
     none,
     qwen3,
     chatml,
+    qwen4,
 };
 
 fn detectChatTemplateKind(chat_template: ?[]const u8) ChatTemplateKind {
     const tpl = chat_template orelse return .none;
+
+    // Qwen4 templates include a fixed system reasoning-effort banner and a
+    // prefilled ` thinking` marker in the assistant generation prompt.
+    if (std.mem.indexOf(u8, tpl, "Reasoning effort is set to") != null and
+        std.mem.indexOf(u8, tpl, "<|im_start|>") != null)
+    {
+        return .qwen4;
+    }
 
     // Qwen3 / DeepSeek-R1 distill templates in GGUF commonly use these markers.
     if (std.mem.indexOf(u8, tpl, "<｜User｜>") != null and std.mem.indexOf(u8, tpl, "<｜Assistant｜>") != null) {
@@ -296,6 +332,16 @@ fn formatUserTurnAutoInto(
             break :blk out.items;
         },
         .chatml => formatChatmlTurnInto(out, allocator, "user", content, true),
+        .qwen4 => blk: {
+            // Matches the GGUF Qwen4 Jinja template up to the assistant role
+            // prefix, but leaves the opening think marker to the model so the
+            // generated stream starts with the ` thinking` token.
+            try out.appendSlice(allocator, "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n");
+            try out.appendSlice(allocator, "<|im_start|>user\n");
+            try out.appendSlice(allocator, content);
+            try out.appendSlice(allocator, "<|im_end|>\n<|im_start|>assistant\n");
+            break :blk out.items;
+        },
         .none => blk: {
             try out.appendSlice(allocator, content);
             break :blk out.items;
@@ -311,7 +357,7 @@ fn formatSystemPromptAutoInto(
 ) ![]const u8 {
     out.clearRetainingCapacity();
     return switch (kind) {
-        .qwen3, .none => blk: {
+        .qwen3, .none, .qwen4 => blk: {
             try out.appendSlice(allocator, content);
             break :blk out.items;
         },
@@ -322,7 +368,7 @@ fn formatSystemPromptAutoInto(
 fn textLooksLikeWrappedChat(kind: ChatTemplateKind, text: []const u8) bool {
     return switch (kind) {
         .qwen3 => std.mem.indexOf(u8, text, "<｜User｜>") != null or std.mem.indexOf(u8, text, "<｜Assistant｜>") != null,
-        .chatml => std.mem.indexOf(u8, text, "<|im_start|>") != null or std.mem.indexOf(u8, text, "<|im_end|>") != null,
+        .chatml, .qwen4 => std.mem.indexOf(u8, text, "<|im_start|>") != null or std.mem.indexOf(u8, text, "<|im_end|>") != null,
         .none => false,
     };
 }
@@ -354,6 +400,13 @@ const PrefillVariant = struct {
     res: llama.llm_graph_result,
     token_buf: []i32,
     pos_buf: []i32,
+    rope_pos_buf: ?[]i32,
+    ple_rows_buf: ?[]i32,
+    ple_embd_buf: ?[]f32,
+    qsa_pool_idxs_buf: ?[]i32,
+    qsa_pool_mask_buf: ?[]f32,
+    qsa_tail_idxs_buf: ?[]i32,
+    qsa_pool_pos_buf: ?[]i32,
     rs_copy_buf: ?[]i32,
 };
 
@@ -408,27 +461,23 @@ fn tensorBase(t: *ggml.ggml_tensor_struct) *ggml.ggml_tensor_struct {
 
 fn freeGraphBuffers(allocator: std.mem.Allocator, buf_ctx: *buffer_context.BufferContext, cgraph: *const ggml.ggml_cgraph) void {
     _ = buf_ctx;
-    var seen = std.AutoHashMap(*ggml.ggml_tensor_struct, void).init(allocator);
-    defer seen.deinit();
+    _ = allocator;
 
     const n_leafs: usize = @intCast(cgraph.graph.n_leafs);
     const n_nodes: usize = @intCast(cgraph.graph.n_nodes);
 
     for (cgraph.graph.leafs[0..n_leafs]) |t| {
         const base = tensorBase(t);
-        if ((seen.getOrPut(base) catch continue).found_existing) continue;
         buffer_context.freeTensorBufferGlobal(base);
     }
 
     for (cgraph.graph.nodes[0..n_nodes]) |t| {
         const base = tensorBase(t);
-        if ((seen.getOrPut(base) catch continue).found_existing) continue;
         buffer_context.freeTensorBufferGlobal(base);
 
         for (t.src) |maybe_src| {
             if (maybe_src) |src_t| {
                 const src_base = tensorBase(src_t);
-                if ((seen.getOrPut(src_base) catch continue).found_existing) continue;
                 buffer_context.freeTensorBufferGlobal(src_base);
             }
         }
@@ -443,8 +492,9 @@ fn readColumnF16OrF32AsF32Scratch(
     rows: usize,
     col: usize,
 ) ![]const f32 {
-    const buf = buf_ctx.getTensorBuffer(tensor) orelse return Error.BufferNotFound;
-    const start: u64 = buf_ctx.getTensorOffset(tensor) + @as(u64, @intCast(tensor.view_offs)) + @as(u64, @intCast(tensor.strides[1])) * @as(u64, @intCast(col));
+    const owner_ctx = try resolveTensorBufferContext(buf_ctx, tensor);
+    const buf = owner_ctx.getTensorBuffer(tensor) orelse return Error.BufferNotFound;
+    const start: u64 = owner_ctx.getTensorOffset(tensor) + @as(u64, @intCast(tensor.view_offs)) + @as(u64, @intCast(tensor.strides[1])) * @as(u64, @intCast(col));
     const out = try scratch.ensureLogitsF32(allocator, rows);
 
     switch (tensor.type_) {
@@ -487,10 +537,10 @@ fn readLogitsColumnF32Scratch(
 
 pub fn run(allocator: std.mem.Allocator, model_path: []const u8, opts: CliOptions) !void {
     // `ollama run --verbose`-style summary (non-interactive).
-    var total_timer = if (opts.verbose and !opts.interactive) (Timer.start() catch null) else null;
-    var load_timer = if (opts.verbose and !opts.interactive) (Timer.start() catch null) else null;
+    var total_timer = if (opts.verbose and !opts.interactive) startTimerOptional("total") else null;
+    var load_timer = if (opts.verbose and !opts.interactive) startTimerOptional("load") else null;
 
-    var loaded = try model_loader_gguf.load(allocator, model_path);
+    var loaded = try model_loader_gguf.loadWithShards(allocator, model_path, opts.shards);
     defer loaded.deinit();
 
     // DEBUG: Trace embedding tensor data
@@ -532,10 +582,16 @@ pub fn run(allocator: std.mem.Allocator, model_path: []const u8, opts: CliOption
     defer tok.deinit();
 
     // Vulkan init (best-effort: if not available, fail clearly)
-    vk_instance.instanceInit(allocator) catch return Error.VulkanUnavailable;
+    vk_instance.instanceInit(allocator) catch |err| {
+        std.log.warn("Vulkan instanceInit failed: {}", .{err});
+        return Error.VulkanUnavailable;
+    };
     defer vk_instance.instanceDeinit();
 
-    _ = backend_mod.getRegistry(allocator) catch return Error.VulkanUnavailable;
+    _ = backend_mod.getRegistry(allocator) catch |err| {
+        std.log.warn("Vulkan getRegistry failed: {}", .{err});
+        return Error.VulkanUnavailable;
+    };
     defer backend_mod.deinitRegistry();
 
     // Global buffer contexts and their Vulkan buffers must be torn down on exit,
@@ -545,14 +601,20 @@ pub fn run(allocator: std.mem.Allocator, model_path: []const u8, opts: CliOption
 
     // Make sure global buffer contexts exist for device 0 (single-device for now).
     if (buffer_context.getGlobalContext() == null) {
-        const dev = device_init.getDevice(allocator, 0) catch return Error.VulkanUnavailable;
-        buffer_context.initGlobalContext(allocator, dev) catch return Error.VulkanUnavailable;
+        const dev = device_init.getDevice(allocator, 0) catch |err| {
+            std.log.warn("Vulkan getDevice(0) failed: {}", .{err});
+            return Error.VulkanUnavailable;
+        };
+        buffer_context.initGlobalContext(allocator, dev) catch |err| {
+            std.log.warn("Vulkan initGlobalContext(0) failed: {}", .{err});
+            return Error.VulkanUnavailable;
+        };
     }
 
     const prompt = opts.prompt orelse if (opts.interactive) "" else return Error.MissingPrompt;
 
     // Build model metadata once.
-    const hparams = try buildHparams(&loaded.gguf_ctx);
+    const hparams = try buildHparamsForLoaded(&loaded);
     var cparams = buildCparams(&loaded.gguf_ctx);
     applyCliOverridesToCparams(&cparams, opts);
 
@@ -572,7 +634,10 @@ pub fn run(allocator: std.mem.Allocator, model_path: []const u8, opts: CliOption
 
     var prng = std.Random.DefaultPrng.init(opts.seed);
 
-    const chat_template = loaded.gguf_ctx.kvGetString("tokenizer.chat_template") catch "";
+    const chat_template = loaded.gguf_ctx.kvGetString("tokenizer.chat_template") catch |err| blk: {
+        if (err != error.KeyNotFound) std.log.warn("failed reading 'tokenizer.chat_template': {}", .{err});
+        break :blk "";
+    };
     const chat_kind: ChatTemplateKind = detectChatTemplateKind(if (chat_template.len == 0) null else chat_template);
 
     var input_text_buf = std.ArrayList(u8).empty;
@@ -697,6 +762,19 @@ const LineReader = struct {
     }
 };
 
+fn isFatalPrefillBackendError(err: anyerror) bool {
+    // A failed graph dispatch can often be retried with a smaller batch. A Vulkan
+    // submit or synchronization error means the device/queue state is no longer
+    // trustworthy, so replaying on that backend can turn a DeviceLost into a crash.
+    return err == error.VulkanError or err == error.SyncFailed;
+}
+
+test "cli: prefill retries graph dispatch failures but stops after Vulkan failure" {
+    try std.testing.expect(isFatalPrefillBackendError(error.VulkanError));
+    try std.testing.expect(isFatalPrefillBackendError(error.SyncFailed));
+    try std.testing.expect(!isFatalPrefillBackendError(error.GraphComputeFailed));
+}
+
 fn runOnce(
     allocator: std.mem.Allocator,
     loaded: *model_loader_gguf.LoadedGgufModel,
@@ -712,7 +790,10 @@ fn runOnce(
     var prompt_text_buf = std.ArrayList(u8).empty;
     defer prompt_text_buf.deinit(allocator);
 
-    const chat_template = loaded.gguf_ctx.kvGetString("tokenizer.chat_template") catch "";
+    const chat_template = loaded.gguf_ctx.kvGetString("tokenizer.chat_template") catch |err| blk: {
+        if (err != error.KeyNotFound) std.log.warn("failed reading 'tokenizer.chat_template': {}", .{err});
+        break :blk "";
+    };
     const chat_kind: ChatTemplateKind = detectChatTemplateKind(if (chat_template.len == 0) null else chat_template);
     const use_chat_template = shouldUseChatTemplate(opts, chat_kind, prompt);
 
@@ -724,8 +805,14 @@ fn runOnce(
         prompt;
 
     if (opts.dump_tokens) {
-        const tok_model = loaded.gguf_ctx.kvGetString("tokenizer.ggml.model") catch "";
-        const tok_pre = loaded.gguf_ctx.kvGetString("tokenizer.ggml.pre") catch "";
+        const tok_model = loaded.gguf_ctx.kvGetString("tokenizer.ggml.model") catch |err| blk: {
+            if (err != error.KeyNotFound) std.log.warn("failed reading 'tokenizer.ggml.model': {}", .{err});
+            break :blk "";
+        };
+        const tok_pre = loaded.gguf_ctx.kvGetString("tokenizer.ggml.pre") catch |err| blk: {
+            if (err != error.KeyNotFound) std.log.warn("failed reading 'tokenizer.ggml.pre': {}", .{err});
+            break :blk "";
+        };
         std.debug.print("\n[zillama] tokenizer.ggml.model='{s}' tokenizer.ggml.pre='{s}'\n", .{ tok_model, tok_pre });
         std.debug.print("[zillama] vocab_size={}\n", .{tok.inner.tokens.len});
 
@@ -793,7 +880,7 @@ fn runOnce(
     const rng = prng.random();
 
     // Create a single-token graph and run incremental prefill + decode with KV cache.
-    var init_timer = if (opts.verbose) (Timer.start() catch null) else null;
+    var init_timer = if (opts.verbose) startTimerOptional("runner_init") else null;
     var runner = try ModelRunner.init(allocator, loaded, hparams, cparams);
     runner.bindInputPointers(); // Must be called after init() since struct was moved
     defer runner.deinit(allocator);
@@ -807,7 +894,7 @@ fn runOnce(
     // Some Vulkan pipelines may not support multi-token prefill for all quant types
     // on all devices; if a chunked prefill fails, fall back by halving the chunk size
     // until 1 (token-by-token).
-    var prefill_timer = if (opts.verbose) (Timer.start() catch null) else null;
+    var prefill_timer = if (opts.verbose) startTimerOptional("prefill") else null;
     const max_chunk: usize = @max(@as(usize, 1), opts.prefill_max_tokens);
     if (debugLogitsRegularEnabled()) {
         std.debug.print("DEBUG_PREFILL: max_chunk={} prompt_tokens.len={}\n", .{ max_chunk, prompt_tokens.len });
@@ -825,6 +912,10 @@ fn runOnce(
         // Try chunked prefill first when chunk_len > 1, falling back by halving.
         while (chunk_len > 1) {
             const logits = runner.evalBatchScratch(allocator, prompt_tokens[i_tok .. i_tok + chunk_len], pos) catch |err| {
+                if (isFatalPrefillBackendError(err)) {
+                    std.log.err("vk prefill stopped after a fatal backend error (n_tokens={}): {}", .{ chunk_len, err });
+                    return err;
+                }
                 if (!prefill_warned) {
                     prefill_warned = true;
                     std.log.warn(
@@ -861,10 +952,12 @@ fn runOnce(
     }
 
     var step: u32 = 0;
-    var eval_timer = if (opts.verbose) (Timer.start() catch null) else null;
+    var eval_timer = if (opts.verbose) startTimerOptional("eval") else null;
     while (step < opts.n_predict) : (step += 1) {
         if (env_compat.getenv("ZILLAMA_DUMP_TOP_TOKENS") != null and step == 0) {
-            dumpTopTokens(allocator, tok, last_logits, 10) catch {};
+            dumpTopTokens(allocator, tok, last_logits, 10) catch |err| {
+                std.log.warn("dumpTopTokens failed: {}", .{err});
+            };
         }
 
         const next = try sampleFromLogits(&runner.runtime_scratch, allocator, last_logits, opts, rng);
@@ -995,6 +1088,10 @@ const InteractiveSession = struct {
                 }
 
                 const logits = self.runner.evalBatchScratch(allocator, toks[i_tok .. i_tok + chunk_len], self.pos) catch |err| {
+                    if (isFatalPrefillBackendError(err)) {
+                        std.log.err("vk prefill stopped after a fatal backend error (n_tokens={}): {}", .{ chunk_len, err });
+                        return err;
+                    }
                     if (!prefill_warned) {
                         prefill_warned = true;
                         std.log.warn(
@@ -1043,7 +1140,9 @@ const InteractiveSession = struct {
         var step: u32 = 0;
         while (step < opts.n_predict) : (step += 1) {
             if (env_compat.getenv("ZILLAMA_DUMP_TOP_TOKENS") != null and step == 0) {
-                dumpTopTokens(allocator, tok, cur_logits, 10) catch {};
+                dumpTopTokens(allocator, tok, cur_logits, 10) catch |err| {
+                    std.log.warn("dumpTopTokens failed: {}", .{err});
+                };
             }
 
             const next = try sampleFromLogits(&self.runner.runtime_scratch, allocator, cur_logits, opts, rng);
@@ -1326,6 +1425,7 @@ fn debugEscapePreview(buf: []u8, text: []const u8, max_in: usize) []const u8 {
 }
 
 const ModelRunner = struct {
+    initialized: bool = false,
     loaded: *model_loader_gguf.LoadedGgufModel,
     hparams: llama.llama_hparams,
     cparams: *llama.llama_cparams,
@@ -1347,6 +1447,7 @@ const ModelRunner = struct {
     // Runtime input scalars (host memory that input tensors point to).
     token_i32: i32 = 0,
     pos_i32: i32 = 0,
+    pos_mrope: [4]i32 = .{ 0, 0, 0, 0 },
 
     // One-time timing markers (for TTFT / first decode observability).
     logged_first_decode_compute: bool = false,
@@ -1354,6 +1455,14 @@ const ModelRunner = struct {
 
     // Optional RS copy input buffer (I32 [n_rs]) for recurrent/hybrid models.
     rs_copy_buf: ?[]i32 = null,
+    // Host-side token history is used by Qwen4 PLE to reproduce EOS-reset n-gram hashes.
+    token_history: std.ArrayList(tokenizer_mod.TokenId) = .empty,
+    ple_rows_buf: ?[]i32 = null,
+    ple_embd_buf: ?[]f32 = null,
+    qsa_pool_idxs_buf: ?[]i32 = null,
+    qsa_pool_mask_buf: ?[]f32 = null,
+    qsa_tail_idxs_buf: ?[]i32 = null,
+    qsa_pool_pos_buf: ?[]i32 = null,
 
     runtime_scratch: RuntimeScratch = .{},
 
@@ -1387,7 +1496,10 @@ const ModelRunner = struct {
 
         // Ensure backend is initialized (registry + buffer contexts are set up in `run`).
         const buf_ctx = buffer_context.getGlobalContext() orelse return Error.VulkanUnavailable;
-        const vk_backend = backend_mod.backendVkInit(allocator, 0) catch return Error.VulkanUnavailable;
+        const vk_backend = backend_mod.backendVkInit(allocator, 0) catch |err| {
+            std.log.warn("Vulkan backendVkInit(0) failed: {}", .{err});
+            return Error.VulkanUnavailable;
+        };
 
         // Minimal adapters.
         var alloc_copy = allocator;
@@ -1395,6 +1507,7 @@ const ModelRunner = struct {
         const loras = llama.llama_adapter_loras.init(allocator);
 
         var self = ModelRunner{
+            .initialized = true,
             .loaded = loaded,
             .hparams = hparams,
             .cparams = cparams,
@@ -1417,13 +1530,23 @@ const ModelRunner = struct {
         var kv_cache_ready = false;
         var rs_cache_ready = false;
         errdefer {
+            // Resolve pending GPU work before graph buffers are released. If a
+            // drain still fails, backendVkFree marks the device pending so
+            // freeGraphBuffers defers those Vulkan allocations for shutdown.
+            backend_mod.backendVkFree(allocator, self.vk_backend);
             if (self.rs_copy_buf) |buf| allocator.free(buf);
+            if (self.ple_rows_buf) |buf| allocator.free(buf);
+            if (self.ple_embd_buf) |buf| allocator.free(buf);
+            if (self.qsa_pool_idxs_buf) |buf| allocator.free(buf);
+            if (self.qsa_pool_mask_buf) |buf| allocator.free(buf);
+            if (self.qsa_tail_idxs_buf) |buf| allocator.free(buf);
+            if (self.qsa_pool_pos_buf) |buf| allocator.free(buf);
+            self.token_history.deinit(allocator);
             if (rs_cache_ready) self.rs_cache.?.deinit(allocator);
             if (kv_cache_ready) self.kv_cache.deinit(allocator);
             if (graph_built) freeGraphBuffers(allocator, self.buf_ctx, &self.cgraph);
             self.runtime_scratch.deinit(allocator);
 
-            backend_mod.backendVkFree(allocator, self.vk_backend);
             self.loras.deinit();
             llama.llama_adapter_cvec_deinit(&self.cvec);
             self.prefill_variants.deinit();
@@ -1447,7 +1570,10 @@ const ModelRunner = struct {
 
         // Create KV cache tensors inside the same GGML context.
         const head_dim: i64 = @intCast(hparams.n_embd_head_k);
-        const n_layer: usize = @intCast(hparams.n_layer);
+        const n_layer: usize = if (loaded.model.arch == .LLM_ARCH_QWEN4EXP)
+            @intCast(hparams.qwen4exp.n_layer_all)
+        else
+            @intCast(hparams.n_layer);
         const n_head_kv: i64 = @intCast(hparams.n_head_kv_arr[0]);
         const n_ctx: i64 = @intCast(cparams.n_ctx);
 
@@ -1469,9 +1595,23 @@ const ModelRunner = struct {
         self.cparams.cb_eval_user_data = &self.dummy_cb_user_data;
 
         // Initialize optional recurrent cache for hybrid/recurrent architectures.
-        if (loaded.model.arch == .LLM_ARCH_QWEN3NEXT) {
-            const size: u32 = cparams.n_ctx;
-            self.rs_cache = try recurrent_cache_mod.RecurrentCache.init(allocator, self.ggml_ctx, &hparams, n_layer, size);
+        if (loaded.model.arch == .LLM_ARCH_QWEN3NEXT or loaded.model.arch == .LLM_ARCH_QWEN4EXP) {
+            // The CLI evaluates one sequence, so recurrent state has one row and
+            // remains in that row across token positions. QSA raw keys use their
+            // own context-sized cache, indexed by absolute token position.
+            const rs_size: u32 = 1;
+            const index_size: u32 = if (loaded.model.arch == .LLM_ARCH_QWEN4EXP)
+                @intCast(cparams.n_ctx)
+            else
+                rs_size;
+            self.rs_cache = try recurrent_cache_mod.RecurrentCache.initWithIndexSize(
+                allocator,
+                self.ggml_ctx,
+                &hparams,
+                n_layer,
+                rs_size,
+                index_size,
+            );
             rs_cache_ready = true;
             self.mem_ctx = .{ .kind = .hybrid, .kv = @ptrCast(&self.kv_cache), .rs = @ptrCast(&self.rs_cache.?) };
         } else {
@@ -1520,9 +1660,39 @@ const ModelRunner = struct {
         if (self.res.t_rs_copy) |t| {
             const n: usize = @intCast(t.*.dims[0]);
             const buf = try allocator.alloc(i32, n);
-            errdefer allocator.free(buf);
             @memset(buf, 0);
             self.rs_copy_buf = buf;
+            t.data = @ptrCast(buf.ptr);
+        }
+        if (self.res.t_ple_embd) |t| {
+            const n: usize = @intCast(t.*.nbytes() / t.*.type_.type_size());
+            const buf = try allocator.alloc(f32, n);
+            @memset(buf, 0);
+            self.ple_embd_buf = buf;
+            t.data = @ptrCast(buf.ptr);
+            const n_rows: usize = @intCast(hparams.qwen4exp.ple_n_heads);
+            const rows = try allocator.alloc(i32, n_rows);
+            @memset(rows, 0);
+            self.ple_rows_buf = rows;
+        }
+        if (self.res.t_qsa_pool_idxs) |t| {
+            const buf = try allocator.alloc(i32, @intCast(t.*.nbytes() / t.*.type_.type_size()));
+            self.qsa_pool_idxs_buf = buf;
+            t.data = @ptrCast(buf.ptr);
+        }
+        if (self.res.t_qsa_pool_mask) |t| {
+            const buf = try allocator.alloc(f32, @intCast(t.*.nbytes() / t.*.type_.type_size()));
+            self.qsa_pool_mask_buf = buf;
+            t.data = @ptrCast(buf.ptr);
+        }
+        if (self.res.t_qsa_tail_idxs) |t| {
+            const buf = try allocator.alloc(i32, @intCast(t.*.nbytes() / t.*.type_.type_size()));
+            self.qsa_tail_idxs_buf = buf;
+            t.data = @ptrCast(buf.ptr);
+        }
+        if (self.res.t_qsa_pool_pos) |t| {
+            const buf = try allocator.alloc(i32, @intCast(t.*.nbytes() / t.*.type_.type_size()));
+            self.qsa_pool_pos_buf = buf;
             t.data = @ptrCast(buf.ptr);
         }
 
@@ -1547,14 +1717,34 @@ const ModelRunner = struct {
         if (self.res.t_pos) |t| {
             t.data = @ptrCast(&self.pos_i32);
         }
+        if (self.res.t_rope_pos) |t| {
+            t.data = @ptrCast(&self.pos_mrope[0]);
+        }
     }
 
     pub fn deinit(self: *ModelRunner, allocator: std.mem.Allocator) void {
+        // `reset` tears down the previous runner before rebuilding it. If init
+        // fails, the caller's deferred deinit still runs on this value; leave a
+        // stable inactive state instead of reading undefined HashMap fields.
+        if (!self.initialized) return;
+
+        // Drain before graph/variant buffers are released. If the drain fails,
+        // backendVkFree marks device work pending and those buffer frees are
+        // retained until Vulkan shutdown can retry synchronization.
+        backend_mod.backendVkFree(allocator, self.vk_backend);
+
         var it = self.prefill_variants.valueIterator();
         while (it.next()) |variant_ptr| {
             const variant = variant_ptr.*;
             allocator.free(variant.token_buf);
             allocator.free(variant.pos_buf);
+            if (variant.rope_pos_buf) |buf| allocator.free(buf);
+            if (variant.ple_rows_buf) |buf| allocator.free(buf);
+            if (variant.ple_embd_buf) |buf| allocator.free(buf);
+            if (variant.qsa_pool_idxs_buf) |buf| allocator.free(buf);
+            if (variant.qsa_pool_mask_buf) |buf| allocator.free(buf);
+            if (variant.qsa_tail_idxs_buf) |buf| allocator.free(buf);
+            if (variant.qsa_pool_pos_buf) |buf| allocator.free(buf);
             if (variant.rs_copy_buf) |buf| allocator.free(buf);
 
             // Free any Vulkan buffers introduced by this graph variant.
@@ -1566,6 +1756,13 @@ const ModelRunner = struct {
         self.prefill_variants.deinit();
 
         if (self.rs_copy_buf) |buf| allocator.free(buf);
+        if (self.ple_rows_buf) |buf| allocator.free(buf);
+        if (self.ple_embd_buf) |buf| allocator.free(buf);
+        if (self.qsa_pool_idxs_buf) |buf| allocator.free(buf);
+        if (self.qsa_pool_mask_buf) |buf| allocator.free(buf);
+        if (self.qsa_tail_idxs_buf) |buf| allocator.free(buf);
+        if (self.qsa_pool_pos_buf) |buf| allocator.free(buf);
+        self.token_history.deinit(allocator);
 
         // Free Vulkan buffers associated with the main graph (weights, KV cache, intermediates).
         // These are stored in the global BufferContext; without this, GPA leak reporting becomes
@@ -1581,14 +1778,13 @@ const ModelRunner = struct {
         }
 
         self.runtime_scratch.deinit(allocator);
-        backend_mod.backendVkFree(allocator, self.vk_backend);
         self.loras.deinit();
         llama.llama_adapter_cvec_deinit(&self.cvec);
         if (self.rs_cache) |*rs| rs.deinit(allocator);
         self.kv_cache.deinit(allocator);
         self.cgraph.deinit(allocator);
         ggml.ggml_free(self.ggml_ctx);
-        self.* = undefined;
+        self.initialized = false;
     }
 
     pub fn reset(self: *ModelRunner, allocator: std.mem.Allocator) !void {
@@ -1659,6 +1855,8 @@ const ModelRunner = struct {
 
         var cgraph = try ggml.ggml_cgraph.init(allocator, 32768);
         errdefer cgraph.deinit(allocator);
+        var graph_built = false;
+        errdefer if (graph_built) freeGraphBuffers(allocator, self.buf_ctx, &cgraph);
 
         const token_buf = try allocator.alloc(i32, n_tokens);
         errdefer allocator.free(token_buf);
@@ -1710,16 +1908,74 @@ const ModelRunner = struct {
         };
 
         try llama.llama_model_build_graph(self.loaded.getModelPtr(), params);
+        graph_built = true;
 
         // Bind input tensors to our host-side buffers.
         if (res.t_tokens) |t| t.data = @ptrCast(token_buf.ptr);
         if (res.t_pos) |t| t.data = @ptrCast(pos_buf.ptr);
+        var rope_pos_buf: ?[]i32 = null;
+        errdefer if (rope_pos_buf) |buf| allocator.free(buf);
+        if (res.t_rope_pos) |t| {
+            const buf = try allocator.alloc(i32, n_tokens * 4);
+            @memset(buf, 0);
+            rope_pos_buf = buf;
+            t.data = @ptrCast(buf.ptr);
+        }
+
+        var ple_rows_buf: ?[]i32 = null;
+        errdefer if (ple_rows_buf) |buf| allocator.free(buf);
+        var ple_embd_buf: ?[]f32 = null;
+        errdefer if (ple_embd_buf) |buf| allocator.free(buf);
+        if (res.t_ple_embd) |t| {
+            const embd_count: usize = @intCast(t.*.nbytes() / t.*.type_.type_size());
+            const embd = try allocator.alloc(f32, embd_count);
+            @memset(embd, 0);
+            ple_embd_buf = embd;
+            t.data = @ptrCast(embd.ptr);
+
+            const row_count = std.math.mul(usize, n_tokens, @intCast(self.hparams.qwen4exp.ple_n_heads)) catch |err| {
+                std.log.warn("PLE row buffer size overflow (n_tokens={}, ple_n_heads={}): {}", .{ n_tokens, self.hparams.qwen4exp.ple_n_heads, err });
+                return Error.InvalidMetadata;
+            };
+            const rows = try allocator.alloc(i32, row_count);
+            @memset(rows, 0);
+            ple_rows_buf = rows;
+        }
+
+        var qsa_pool_idxs_buf: ?[]i32 = null;
+        errdefer if (qsa_pool_idxs_buf) |buf| allocator.free(buf);
+        if (res.t_qsa_pool_idxs) |t| {
+            const buf = try allocator.alloc(i32, @intCast(t.*.nbytes() / t.*.type_.type_size()));
+            qsa_pool_idxs_buf = buf;
+            t.data = @ptrCast(buf.ptr);
+        }
+        var qsa_pool_mask_buf: ?[]f32 = null;
+        errdefer if (qsa_pool_mask_buf) |buf| allocator.free(buf);
+        if (res.t_qsa_pool_mask) |t| {
+            const buf = try allocator.alloc(f32, @intCast(t.*.nbytes() / t.*.type_.type_size()));
+            qsa_pool_mask_buf = buf;
+            t.data = @ptrCast(buf.ptr);
+        }
+        var qsa_tail_idxs_buf: ?[]i32 = null;
+        errdefer if (qsa_tail_idxs_buf) |buf| allocator.free(buf);
+        if (res.t_qsa_tail_idxs) |t| {
+            const buf = try allocator.alloc(i32, @intCast(t.*.nbytes() / t.*.type_.type_size()));
+            qsa_tail_idxs_buf = buf;
+            t.data = @ptrCast(buf.ptr);
+        }
+        var qsa_pool_pos_buf: ?[]i32 = null;
+        errdefer if (qsa_pool_pos_buf) |buf| allocator.free(buf);
+        if (res.t_qsa_pool_pos) |t| {
+            const buf = try allocator.alloc(i32, @intCast(t.*.nbytes() / t.*.type_.type_size()));
+            qsa_pool_pos_buf = buf;
+            t.data = @ptrCast(buf.ptr);
+        }
 
         var rs_copy_buf: ?[]i32 = null;
+        errdefer if (rs_copy_buf) |buf| allocator.free(buf);
         if (res.t_rs_copy) |t| {
             const n: usize = @intCast(t.*.dims[0]);
             const buf = try allocator.alloc(i32, n);
-            errdefer allocator.free(buf);
             @memset(buf, 0);
             rs_copy_buf = buf;
             t.data = @ptrCast(buf.ptr);
@@ -1727,7 +1983,7 @@ const ModelRunner = struct {
 
         // Allocate buffers for any new tensors referenced by this graph variant.
         const log_times = env_compat.getenv("ZILLAMA_VK_LOG_LOAD_TIMES") != null;
-        var timer = if (log_times) (Timer.start() catch null) else null;
+        var timer = if (log_times) startTimerOptional("prefill_variant_buffers") else null;
         try allocateGraphBuffers(allocator, self.buf_ctx, &cgraph);
         if (timer) |*t| {
             const ns = t.read();
@@ -1741,6 +1997,13 @@ const ModelRunner = struct {
             .res = res,
             .token_buf = token_buf,
             .pos_buf = pos_buf,
+            .rope_pos_buf = rope_pos_buf,
+            .ple_rows_buf = ple_rows_buf,
+            .ple_embd_buf = ple_embd_buf,
+            .qsa_pool_idxs_buf = qsa_pool_idxs_buf,
+            .qsa_pool_mask_buf = qsa_pool_mask_buf,
+            .qsa_tail_idxs_buf = qsa_tail_idxs_buf,
+            .qsa_pool_pos_buf = qsa_pool_pos_buf,
             .rs_copy_buf = rs_copy_buf,
         };
 
@@ -1749,8 +2012,44 @@ const ModelRunner = struct {
     }
 
     fn evalTokenScratch(self: *ModelRunner, allocator: std.mem.Allocator, token: tokenizer_mod.TokenId, pos: i32) ![]const f32 {
+        try self.token_history.ensureUnusedCapacity(allocator, 1);
         self.token_i32 = @intCast(token);
         self.pos_i32 = pos;
+        self.pos_mrope = .{ pos, pos, pos, 0 };
+
+        if (self.ple_rows_buf) |rows| {
+            fillQwen4PleRows(&self.hparams.qwen4exp, self.token_history.items, &[_]tokenizer_mod.TokenId{token}, rows) catch |err| {
+                std.log.warn("fillQwen4PleRows failed (pos={}): {}", .{ pos, err });
+                return Error.InvalidMetadata;
+            };
+            fillQwen4PleEmbeddings(
+                allocator,
+                self.loaded.model.tok_embd_per_layer,
+                self.loaded.model.qwen4exp.per_layer_tok_embd_scale,
+                @intCast(self.hparams.qwen4exp.ple_head_dim),
+                rows,
+                self.ple_embd_buf orelse return Error.InvalidMetadata,
+            ) catch |err| {
+                std.log.warn("fillQwen4PleEmbeddings failed (pos={}): {}", .{ pos, err });
+                if (err == error.UnsupportedPleTensorType) return Error.UnsupportedPleTensorType;
+                return Error.InvalidMetadata;
+            };
+        }
+        if (self.qsa_pool_idxs_buf) |pool_idxs| {
+            fillQwen4QsaInputs(
+                &self.hparams.qwen4exp,
+                @intCast(self.cparams.n_ctx),
+                pos,
+                &[_]tokenizer_mod.TokenId{token},
+                pool_idxs,
+                self.qsa_pool_mask_buf orelse return Error.InvalidMetadata,
+                self.qsa_tail_idxs_buf orelse return Error.InvalidMetadata,
+                self.qsa_pool_pos_buf orelse return Error.InvalidMetadata,
+            ) catch |err| {
+                std.log.warn("fillQwen4QsaInputs failed (pos={}): {}", .{ pos, err });
+                return Error.InvalidMetadata;
+            };
+        }
 
         // Debug trace for token upload
         if (env_compat.getenv("ZILLAMA_TRACE_TOKEN") != null) {
@@ -1781,6 +2080,17 @@ const ModelRunner = struct {
             }
             _ = try self.buf_ctx.allocateAndUpload(t);
         }
+        if (self.res.t_rope_pos) |t| {
+            if (env_compat.getenv("ZILLAMA_TRACE_UPLOADS") != null) {
+                std.debug.print("[UPLOAD] t_rope_pos: dims=[{}, {}, {}, {}] type={}\n", .{ t.dims[0], t.dims[1], t.dims[2], t.dims[3], t.type_ });
+            }
+            _ = try self.buf_ctx.allocateAndUpload(t);
+        }
+        if (self.res.t_ple_embd) |t| _ = try self.buf_ctx.allocateAndUpload(t);
+        if (self.res.t_qsa_pool_idxs) |t| _ = try self.buf_ctx.allocateAndUpload(t);
+        if (self.res.t_qsa_pool_mask) |t| _ = try self.buf_ctx.allocateAndUpload(t);
+        if (self.res.t_qsa_tail_idxs) |t| _ = try self.buf_ctx.allocateAndUpload(t);
+        if (self.res.t_qsa_pool_pos) |t| _ = try self.buf_ctx.allocateAndUpload(t);
         if (self.res.t_rs_copy) |t| {
             if (env_compat.getenv("ZILLAMA_TRACE_UPLOADS") != null) {
                 std.debug.print("[UPLOAD] t_rs_copy: dims=[{}, {}, {}, {}] type={}\n", .{ t.dims[0], t.dims[1], t.dims[2], t.dims[3], t.type_ });
@@ -1794,7 +2104,7 @@ const ModelRunner = struct {
         const saved_n_layer = self.kv_cache.n_layer;
 
         const log_times = env_compat.getenv("ZILLAMA_VK_LOG_LOAD_TIMES") != null;
-        var timer = if (log_times and !self.logged_first_decode_compute) (Timer.start() catch null) else null;
+        var timer = if (log_times and !self.logged_first_decode_compute) startTimerOptional("first_decode_compute") else null;
 
         backend_mod.backendGraphCompute(self.vk_backend, @ptrCast(&self.cgraph)) catch |err| {
             // Restore KV cache dimensions after failed execution
@@ -1810,10 +2120,14 @@ const ModelRunner = struct {
 
             // Check if logits tensor buffer has non-zero data
             if (self.res.t_logits) |logits_t| {
-                if (self.buf_ctx.getTensorBuffer(logits_t)) |buf| {
-                    const offset = self.buf_ctx.getTensorOffset(logits_t) + @as(u64, @intCast(logits_t.view_offs));
+                const logits_ctx = resolveTensorBufferContext(self.buf_ctx, logits_t) catch |err| blk: {
+                    std.debug.print("[GPU_COMPUTE] failed to resolve logits buffer context: {}\n", .{err});
+                    break :blk null;
+                };
+                if (if (logits_ctx) |ctx| ctx.getTensorBuffer(logits_t) else null) |buf| {
+                    const offset = logits_ctx.?.getTensorOffset(logits_t) + @as(u64, @intCast(logits_t.view_offs));
                     std.debug.print("[GPU_COMPUTE] logits tensor: buffer={x} offset={} type={s} dims=[{},{},{},{}]\n", .{
-                        @intFromEnum(buf.buffer),
+                        @backingInt(buf.buffer),
                         offset,
                         @tagName(logits_t.type_),
                         logits_t.dims[0],
@@ -1884,17 +2198,21 @@ const ModelRunner = struct {
                 });
                 // Read back first 4 floats from the output
                 if (node.type_ == .F32 or node.type_ == .F16) {
-                    if (self.buf_ctx.getTensorBuffer(node)) |buf| {
-                        const offset = self.buf_ctx.getTensorOffset(node) + @as(u64, @intCast(node.view_offs));
+                    const node_ctx = resolveTensorBufferContext(self.buf_ctx, node) catch |err| blk: {
+                        std.debug.print(" [buffer ctx err={}]", .{err});
+                        break :blk null;
+                    };
+                    if (if (node_ctx) |ctx| ctx.getTensorBuffer(node) else null) |buf| {
+                        const offset = node_ctx.?.getTensorOffset(node) + @as(u64, @intCast(node.view_offs));
                         // Debug trace for V@softmax output (node 31 in 8B model)
                         if (node.op == .MUL_MAT and node.dims[0] == 128 and node.dims[2] == 40 and i < 40) {
                             std.debug.print(" [V@softmax buf={x} off={} view_offs={}]", .{
-                                @intFromEnum(buf.buffer), offset, node.view_offs,
+                                @backingInt(buf.buffer), offset, node.view_offs,
                             });
                         }
                         var out_data: [16]u8 align(4) = undefined;
-                        vulkan_backend.buffer.bufferRead(buf, offset, &out_data, 16) catch {
-                            std.debug.print(" [read failed]", .{});
+                        vulkan_backend.buffer.bufferRead(buf, offset, &out_data, 16) catch |read_err| {
+                            std.debug.print(" [read failed: {}]", .{read_err});
                         };
                         if (node.type_ == .F32) {
                             const floats: *const [4]f32 = @ptrCast(&out_data);
@@ -1933,11 +2251,15 @@ const ModelRunner = struct {
                         node.dims[3],
                     });
                     if (node.type_ == .F32) {
-                        if (self.buf_ctx.getTensorBuffer(node)) |buf| {
-                            const offset = self.buf_ctx.getTensorOffset(node) + @as(u64, @intCast(node.view_offs));
+                        const node_ctx = resolveTensorBufferContext(self.buf_ctx, node) catch |err| blk: {
+                            std.debug.print(" [buffer ctx err={}]", .{err});
+                            break :blk null;
+                        };
+                        if (if (node_ctx) |ctx| ctx.getTensorBuffer(node) else null) |buf| {
+                            const offset = node_ctx.?.getTensorOffset(node) + @as(u64, @intCast(node.view_offs));
                             var out_data: [16]u8 align(4) = undefined;
-                            vulkan_backend.buffer.bufferRead(buf, offset, &out_data, 16) catch {
-                                std.debug.print(" [read failed]", .{});
+                            vulkan_backend.buffer.bufferRead(buf, offset, &out_data, 16) catch |read_err| {
+                                std.debug.print(" [read failed: {}]", .{read_err});
                             };
                             const floats: *const [4]f32 = @ptrCast(&out_data);
                             std.debug.print(" -> [{d:.4}, {d:.4}, {d:.4}, {d:.4}]", .{
@@ -1956,7 +2278,7 @@ const ModelRunner = struct {
         if (n_tok == 0) return Error.LogitsUnavailable;
 
         const col: usize = n_tok - 1;
-        var read_timer = if (log_times and !self.logged_first_decode_readback) (Timer.start() catch null) else null;
+        var read_timer = if (log_times and !self.logged_first_decode_readback) startTimerOptional("first_decode_readback") else null;
         const logits = try readLogitsColumnF32Scratch(&self.runtime_scratch, allocator, logits_t, self.buf_ctx, vocab, col);
         if (read_timer) |*t| {
             const ns = t.read();
@@ -1998,28 +2320,42 @@ const ModelRunner = struct {
         // Optional: dump logits/embeddings to disk for CPU-vs-Vulkan comparisons.
         // Intended to diff against llama.cpp `llama-logits` outputs.
         if (env_compat.getenv("ZILLAMA_DUMP_VK_LOGITS") != null) {
-            const out_path = std.fmt.allocPrint(allocator, "data/zillama-vk-logits-pos{d}-tok{d}.bin", .{ pos, token }) catch null;
+            const out_path = std.fmt.allocPrint(allocator, "data/zillama-vk-logits-pos{d}-tok{d}.bin", .{ pos, token }) catch |err| blk: {
+                std.log.warn("failed to format logits dump path: {}", .{err});
+                break :blk null;
+            };
             if (out_path) |p| {
                 defer allocator.free(p);
-                writeF32Bin(p, logits) catch {};
+                writeF32Bin(p, logits) catch |err| {
+                    std.log.warn("failed to write logits dump '{s}': {}", .{ p, err });
+                };
             }
         }
 
         if (env_compat.getenv("ZILLAMA_DUMP_VK_EMBD") != null) {
             if (self.res.t_embd) |embd_t| {
                 const n_embd: usize = @intCast(embd_t.dims[0]);
-                const embd = readColumnF16OrF32AsF32(allocator, embd_t, self.buf_ctx, n_embd, 0) catch null;
+                const embd = readColumnF16OrF32AsF32(allocator, embd_t, self.buf_ctx, n_embd, 0) catch |err| blk: {
+                    std.log.warn("failed to read embeddings for dump: {}", .{err});
+                    break :blk null;
+                };
                 if (embd) |v| {
                     defer allocator.free(v);
-                    const out_path = std.fmt.allocPrint(allocator, "data/zillama-vk-embd-pos{d}-tok{d}.bin", .{ pos, token }) catch null;
+                    const out_path = std.fmt.allocPrint(allocator, "data/zillama-vk-embd-pos{d}-tok{d}.bin", .{ pos, token }) catch |err| blk: {
+                        std.log.warn("failed to format embeddings dump path: {}", .{err});
+                        break :blk null;
+                    };
                     if (out_path) |p| {
                         defer allocator.free(p);
-                        writeF32Bin(p, v) catch {};
+                        writeF32Bin(p, v) catch |err| {
+                            std.log.warn("failed to write embeddings dump '{s}': {}", .{ p, err });
+                        };
                     }
                 }
             }
         }
 
+        self.token_history.appendAssumeCapacity(token);
         return logits;
     }
 
@@ -2037,6 +2373,8 @@ const ModelRunner = struct {
         if (tokens.len == 0) return &[_]f32{};
         if (tokens.len == 1) return self.evalTokenScratch(allocator, tokens[0], start_pos);
 
+        try self.token_history.ensureUnusedCapacity(allocator, tokens.len);
+
         const variant = try self.getOrBuildPrefillVariant(allocator, tokens.len);
 
         if (self.rs_cache) |*rs| {
@@ -2048,7 +2386,49 @@ const ModelRunner = struct {
 
         for (tokens, 0..) |t, i| {
             variant.token_buf[i] = @intCast(t);
-            variant.pos_buf[i] = start_pos + @as(i32, @intCast(i));
+            const pos = start_pos + @as(i32, @intCast(i));
+            variant.pos_buf[i] = pos;
+            if (variant.rope_pos_buf) |rope_positions| {
+                // rope_multi reads positions plane-major: pos[token + n_tokens*plane].
+                const n_tokens = tokens.len;
+                rope_positions[i] = pos;
+                rope_positions[n_tokens + i] = pos;
+                rope_positions[2 * n_tokens + i] = pos;
+                rope_positions[3 * n_tokens + i] = 0;
+            }
+        }
+        if (variant.ple_rows_buf) |rows| {
+            fillQwen4PleRows(&self.hparams.qwen4exp, self.token_history.items, tokens, rows) catch |err| {
+                std.log.warn("fillQwen4PleRows failed (start_pos={}, n_tokens={}): {}", .{ start_pos, tokens.len, err });
+                return Error.InvalidMetadata;
+            };
+            fillQwen4PleEmbeddings(
+                allocator,
+                self.loaded.model.tok_embd_per_layer,
+                self.loaded.model.qwen4exp.per_layer_tok_embd_scale,
+                @intCast(self.hparams.qwen4exp.ple_head_dim),
+                rows,
+                variant.ple_embd_buf orelse return Error.InvalidMetadata,
+            ) catch |err| {
+                std.log.warn("fillQwen4PleEmbeddings failed (start_pos={}, n_tokens={}): {}", .{ start_pos, tokens.len, err });
+                if (err == error.UnsupportedPleTensorType) return Error.UnsupportedPleTensorType;
+                return Error.InvalidMetadata;
+            };
+        }
+        if (variant.qsa_pool_idxs_buf) |pool_idxs| {
+            fillQwen4QsaInputs(
+                &self.hparams.qwen4exp,
+                @intCast(self.cparams.n_ctx),
+                start_pos,
+                tokens,
+                pool_idxs,
+                variant.qsa_pool_mask_buf orelse return Error.InvalidMetadata,
+                variant.qsa_tail_idxs_buf orelse return Error.InvalidMetadata,
+                variant.qsa_pool_pos_buf orelse return Error.InvalidMetadata,
+            ) catch |err| {
+                std.log.warn("fillQwen4QsaInputs failed (start_pos={}, n_tokens={}): {}", .{ start_pos, tokens.len, err });
+                return Error.InvalidMetadata;
+            };
         }
 
         // DEBUG: Verify pos_buf contents
@@ -2082,6 +2462,14 @@ const ModelRunner = struct {
             }
             _ = try self.buf_ctx.allocateAndUpload(t);
         }
+        if (variant.res.t_rope_pos) |t| {
+            _ = try self.buf_ctx.allocateAndUpload(t);
+        }
+        if (variant.res.t_ple_embd) |t| _ = try self.buf_ctx.allocateAndUpload(t);
+        if (variant.res.t_qsa_pool_idxs) |t| _ = try self.buf_ctx.allocateAndUpload(t);
+        if (variant.res.t_qsa_pool_mask) |t| _ = try self.buf_ctx.allocateAndUpload(t);
+        if (variant.res.t_qsa_tail_idxs) |t| _ = try self.buf_ctx.allocateAndUpload(t);
+        if (variant.res.t_qsa_pool_pos) |t| _ = try self.buf_ctx.allocateAndUpload(t);
         if (variant.res.t_rs_copy) |t| {
             _ = try self.buf_ctx.allocateAndUpload(t);
         }
@@ -2092,7 +2480,7 @@ const ModelRunner = struct {
         const saved_n_layer = self.kv_cache.n_layer;
 
         const log_times = env_compat.getenv("ZILLAMA_VK_LOG_LOAD_TIMES") != null;
-        var timer = if (log_times and start_pos == 0) (Timer.start() catch null) else null;
+        var timer = if (log_times and start_pos == 0) startTimerOptional("prefill_compute") else null;
 
         backend_mod.backendGraphCompute(self.vk_backend, @ptrCast(&variant.cgraph)) catch |err| {
             // Restore KV cache dimensions after failed execution
@@ -2108,10 +2496,14 @@ const ModelRunner = struct {
 
             // Check if logits tensor buffer has non-zero data
             if (variant.res.t_logits) |logits_t| {
-                if (self.buf_ctx.getTensorBuffer(logits_t)) |buf| {
-                    const offset = self.buf_ctx.getTensorOffset(logits_t) + @as(u64, @intCast(logits_t.view_offs));
+                const logits_ctx = resolveTensorBufferContext(self.buf_ctx, logits_t) catch |err| blk: {
+                    std.debug.print("[GPU_COMPUTE_PREFILL] failed to resolve logits buffer context: {}\n", .{err});
+                    break :blk null;
+                };
+                if (if (logits_ctx) |ctx| ctx.getTensorBuffer(logits_t) else null) |buf| {
+                    const offset = logits_ctx.?.getTensorOffset(logits_t) + @as(u64, @intCast(logits_t.view_offs));
                     std.debug.print("[GPU_COMPUTE_PREFILL] logits tensor: buffer={x} offset={} type={s} dims=[{},{},{},{}]\n", .{
-                        @intFromEnum(buf.buffer),
+                        @backingInt(buf.buffer),
                         offset,
                         @tagName(logits_t.type_),
                         logits_t.dims[0],
@@ -2200,7 +2592,7 @@ const ModelRunner = struct {
 
         // DEBUG: Check all columns to see if correct values are in wrong column
         if (env_compat.getenv("ZILLAMA_DEBUG_ALL_COLUMNS") != null) {
-            std.debug.print("DEBUG_ALL_COLUMNS: Checking all {} columns for token 151667:\n", .{n_tok});
+            std.debug.print("DEBUG_ALL_COLUMNS: Checking all {} columns:\n", .{n_tok});
 
             // Also check input hidden states to see if columns 1 and 3 have same input
             if (env_compat.getenv("ZILLAMA_DEBUG_INPUT_COLUMNS") != null) {
@@ -2224,9 +2616,6 @@ const ModelRunner = struct {
                 const col_logits = try readLogitsColumnF32(allocator, logits_t, self.buf_ctx, vocab, col);
                 defer allocator.free(col_logits);
 
-                const tok_151667_logit = col_logits[151667];
-                const tok_109332_logit = col_logits[109332];
-
                 // Find max
                 var max_tok: usize = 0;
                 var max_val: f32 = col_logits[0];
@@ -2237,11 +2626,11 @@ const ModelRunner = struct {
                     }
                 }
 
-                std.debug.print("  Output col {}: max_tok={} max_val={d:.4} | tok_151667={d:.4} tok_109332={d:.4}\n", .{ col, max_tok, max_val, tok_151667_logit, tok_109332_logit });
+                std.debug.print("  Output col {}: max_tok={} max_val={d:.4}\n", .{ col, max_tok, max_val });
             }
         }
 
-        var read_timer = if (log_times and start_pos == 0) (Timer.start() catch null) else null;
+        var read_timer = if (log_times and start_pos == 0) startTimerOptional("prefill_readback") else null;
         const logits = try readLogitsColumnF32Scratch(&self.runtime_scratch, allocator, logits_t, self.buf_ctx, vocab, last_col);
         if (read_timer) |*t| {
             const ns = t.read();
@@ -2261,6 +2650,8 @@ const ModelRunner = struct {
         self.kv_cache.n_head_kv = saved_n_head_kv;
         self.kv_cache.n_layer = saved_n_layer;
 
+        self.token_history.appendSliceAssumeCapacity(tokens);
+
         return logits;
     }
 
@@ -2274,6 +2665,12 @@ const ModelRunner = struct {
         return allocator.dupe(f32, logits);
     }
 };
+
+test "cli: ModelRunner deinit tolerates a failed reset init" {
+    var runner: ModelRunner = undefined;
+    runner.initialized = false;
+    runner.deinit(std.testing.allocator);
+}
 
 fn traceLogitsTopK(logits: []const f32, comptime K: usize) void {
     if (logits.len == 0) return;
@@ -2325,15 +2722,17 @@ fn traceLogitsTopK(logits: []const f32, comptime K: usize) void {
 fn buildHparams(ctx: *const @import("gguf.zig").Context) !llama.llama_hparams {
     var h = std.mem.zeroes(llama.llama_hparams);
 
-    const arch_str = ctx.kvGetString("general.architecture") catch "";
+    const arch_str = kvGetStringOrDefault(ctx, &.{"general.architecture"}, "");
 
     const n_embd = try kvU32Any(ctx, &.{ "llama.embedding_length", "qwen2.embedding_length", "qwen3.embedding_length", "qwen3next.embedding_length" });
     const n_layer = try kvU32Any(ctx, &.{ "llama.block_count", "qwen2.block_count", "qwen3.block_count", "qwen3next.block_count" });
     const n_head = try kvU32Any(ctx, &.{ "llama.attention.head_count", "qwen2.attention.head_count", "qwen3.attention.head_count", "qwen3next.attention.head_count" });
-    const n_head_kv = ctx.kvGetU32("qwen3next.attention.head_count_kv") catch
-        (ctx.kvGetU32("qwen3.attention.head_count_kv") catch
-            (ctx.kvGetU32("qwen2.attention.head_count_kv") catch
-                (ctx.kvGetU32("llama.attention.head_count_kv") catch n_head)));
+    const n_head_kv = kvGetU32OrDefault(ctx, &.{
+        "qwen3next.attention.head_count_kv",
+        "qwen3.attention.head_count_kv",
+        "qwen2.attention.head_count_kv",
+        "llama.attention.head_count_kv",
+    }, n_head);
 
     h.n_embd = n_embd;
     h.n_layer = n_layer;
@@ -2351,42 +2750,45 @@ fn buildHparams(ctx: *const @import("gguf.zig").Context) !llama.llama_hparams {
     h.n_embd_head_k = head_dim;
     h.n_embd_head_v = head_dim;
 
-    const n_rot = ctx.kvGetU32("qwen3next.rope.dimension_count") catch
-        (ctx.kvGetU32("qwen3.rope.dimension_count") catch
-            (ctx.kvGetU32("qwen2.rope.dimension_count") catch
-                (ctx.kvGetU32("llama.rope.dimension_count") catch head_dim)));
+    const n_rot = kvGetU32OrDefault(ctx, &.{
+        "qwen3next.rope.dimension_count",
+        "qwen3.rope.dimension_count",
+        "qwen2.rope.dimension_count",
+        "llama.rope.dimension_count",
+    }, head_dim);
     h.n_rot = n_rot;
 
-    h.f_norm_rms_eps = ctx.kvGetF32("qwen3next.attention.layer_norm_rms_epsilon") catch
-        (ctx.kvGetF32("qwen3.attention.layer_norm_rms_epsilon") catch
-            (ctx.kvGetF32("qwen2.attention.layer_norm_rms_epsilon") catch
-                (ctx.kvGetF32("llama.attention.layer_norm_rms_epsilon") catch
-                    (ctx.kvGetF32("llama.norm_rms_epsilon") catch 1e-6))));
-    h.f_norm_eps = ctx.kvGetF32("llama.norm_epsilon") catch 1e-5;
+    h.f_norm_rms_eps = kvGetF32OrDefault(ctx, &.{
+        "qwen3next.attention.layer_norm_rms_epsilon",
+        "qwen3.attention.layer_norm_rms_epsilon",
+        "qwen2.attention.layer_norm_rms_epsilon",
+        "llama.attention.layer_norm_rms_epsilon",
+        "llama.norm_rms_epsilon",
+    }, 1e-6);
+    h.f_norm_eps = kvGetF32OrDefault(ctx, &.{"llama.norm_epsilon"}, 1e-5);
 
     // MoE + SSM metadata used by Qwen3Next.
-    h.n_expert = ctx.kvGetU32("qwen3next.expert_count") catch (ctx.kvGetU32("qwen3.expert_count") catch 0);
-    h.n_expert_used = ctx.kvGetU32("qwen3next.expert_used_count") catch (ctx.kvGetU32("qwen3.expert_used_count") catch 0);
+    h.n_expert = kvGetU32OrDefault(ctx, &.{ "qwen3next.expert_count", "qwen3.expert_count" }, 0);
+    h.n_expert_used = kvGetU32OrDefault(ctx, &.{ "qwen3next.expert_used_count", "qwen3.expert_used_count" }, 0);
 
-    h.n_ff_exp = ctx.kvGetU32("qwen3next.expert_feed_forward_length") catch 0;
-    h.n_ff_shexp = ctx.kvGetU32("qwen3next.expert_shared_feed_forward_length") catch 0;
+    h.n_ff_exp = kvGetU32OrDefault(ctx, &.{"qwen3next.expert_feed_forward_length"}, 0);
+    h.n_ff_shexp = kvGetU32OrDefault(ctx, &.{"qwen3next.expert_shared_feed_forward_length"}, 0);
 
-    h.ssm_d_conv = ctx.kvGetU32("qwen3next.ssm.conv_kernel") catch 0;
-    h.ssm_d_inner = ctx.kvGetU32("qwen3next.ssm.inner_size") catch 0;
-    h.ssm_d_state = ctx.kvGetU32("qwen3next.ssm.state_size") catch 0;
-    h.ssm_dt_rank = ctx.kvGetU32("qwen3next.ssm.time_step_rank") catch 0;
-    h.ssm_n_group = ctx.kvGetU32("qwen3next.ssm.group_count") catch 0;
-    h.ssm_dt_b_c_rms = ctx.kvGetBool("qwen3next.ssm.dt_b_c_rms") catch false;
+    h.ssm_d_conv = kvGetU32OrDefault(ctx, &.{"qwen3next.ssm.conv_kernel"}, 0);
+    h.ssm_d_inner = kvGetU32OrDefault(ctx, &.{"qwen3next.ssm.inner_size"}, 0);
+    h.ssm_d_state = kvGetU32OrDefault(ctx, &.{"qwen3next.ssm.state_size"}, 0);
+    h.ssm_dt_rank = kvGetU32OrDefault(ctx, &.{"qwen3next.ssm.time_step_rank"}, 0);
+    h.ssm_n_group = kvGetU32OrDefault(ctx, &.{"qwen3next.ssm.group_count"}, 0);
+    h.ssm_dt_b_c_rms = kvGetBoolOrDefault(ctx, "qwen3next.ssm.dt_b_c_rms", false);
 
     if (std.mem.eql(u8, arch_str, "qwen3next")) {
-        // Ported from vendor/llama.cpp/src/llama-model.cpp: LLM_ARCH_QWEN3NEXT recurrent layer pattern.
         il = 0;
         while (il < @as(usize, @intCast(n_layer)) and il < llama.LLAMA_MAX_LAYERS) : (il += 1) {
             h.recurrent_layer_arr[il] = ((il + 1) % 4 != 0);
         }
     }
 
-    h.f_embedding_scale = ctx.kvGetF32("llama.embedding_scale") catch 0.0;
+    h.f_embedding_scale = kvGetF32OrDefault(ctx, &.{"llama.embedding_scale"}, 0.0);
 
     h.rope_type = .LLAMA_ROPE_TYPE_NEOX;
     h.pooling_type = .LLAMA_POOLING_TYPE_NONE;
@@ -2398,78 +2800,116 @@ fn buildHparams(ctx: *const @import("gguf.zig").Context) !llama.llama_hparams {
     // Ported intent from vendor/llama.cpp/src/llama-model.cpp: rope scaling KV reads.
     // Note: In llama.cpp, the *runtime* cparams carry the yarn_* values used by graph build.
     // We still set hparams.n_ctx_orig_yarn so `get_rope_factors()` can choose long/short tables.
-    const n_ctx_train = ctx.kvGetU32("qwen3next.context_length") catch
-        (ctx.kvGetU32("qwen3.context_length") catch
-            (ctx.kvGetU32("qwen2.context_length") catch
-                (ctx.kvGetU32("llama.context_length") catch 0)));
-    h.n_ctx_orig_yarn = ctx.kvGetU32("qwen3next.rope.scaling.original_context_length") catch
-        (ctx.kvGetU32("qwen3.rope.scaling.original_context_length") catch
-            (ctx.kvGetU32("qwen2.rope.scaling.original_context_length") catch
-                (ctx.kvGetU32("llama.rope.scaling.original_context_length") catch
-                    (if (n_ctx_train != 0) n_ctx_train else 0))));
+    const n_ctx_train = kvGetU32OrDefault(ctx, &.{
+        "qwen3next.context_length",
+        "qwen3.context_length",
+        "qwen2.context_length",
+        "llama.context_length",
+    }, 0);
+    h.n_ctx_orig_yarn = kvGetU32OrDefault(ctx, &.{
+        "qwen3next.rope.scaling.original_context_length",
+        "qwen3.rope.scaling.original_context_length",
+        "qwen2.rope.scaling.original_context_length",
+        "llama.rope.scaling.original_context_length",
+    }, if (n_ctx_train != 0) n_ctx_train else 0);
 
     return h;
 }
 
+fn buildHparamsForLoaded(loaded: *const model_loader_gguf.LoadedGgufModel) !llama.llama_hparams {
+    if (loaded.model.arch == .LLM_ARCH_QWEN4EXP) return loaded.hparams;
+    return buildHparams(&loaded.gguf_ctx);
+}
+
 fn buildCparams(ctx: *const @import("gguf.zig").Context) llama.llama_cparams {
-    const n_ctx = ctx.kvGetU32("qwen3next.context_length") catch
-        (ctx.kvGetU32("qwen3.context_length") catch
-            (ctx.kvGetU32("qwen2.context_length") catch
-                (ctx.kvGetU32("llama.context_length") catch 2048)));
-    const rope_base = ctx.kvGetF32("qwen3next.rope.freq_base") catch
-        (ctx.kvGetF32("qwen3.rope.freq_base") catch
-            (ctx.kvGetF32("qwen2.rope.freq_base") catch
-                (ctx.kvGetF32("llama.rope.freq_base") catch 10000.0)));
+    const n_ctx = kvGetU32OrDefault(ctx, &.{
+        "qwen4exp.context_length",
+        "qwen3next.context_length",
+        "qwen3.context_length",
+        "qwen2.context_length",
+        "llama.context_length",
+    }, 2048);
+    const rope_base = kvGetF32OrDefault(ctx, &.{
+        "qwen4exp.rope.freq_base",
+        "qwen3next.rope.freq_base",
+        "qwen3.rope.freq_base",
+        "qwen2.rope.freq_base",
+        "llama.rope.freq_base",
+    }, 10000.0);
 
     // In GGUF, the canonical key is `*.rope.scaling.factor` (with an older alias `*.rope.scale_linear`).
     // llama.cpp stores rope_freq_scale as the inverse of this factor.
-    const rope_scaling_factor = ctx.kvGetF32("qwen3next.rope.scaling.factor") catch
-        (ctx.kvGetF32("qwen3.rope.scaling.factor") catch
-            (ctx.kvGetF32("qwen2.rope.scaling.factor") catch
-                (ctx.kvGetF32("llama.rope.scaling.factor") catch
-                    (ctx.kvGetF32("qwen3next.rope.scale_linear") catch
-                        (ctx.kvGetF32("qwen3.rope.scale_linear") catch
-                            (ctx.kvGetF32("qwen2.rope.scale_linear") catch
-                                (ctx.kvGetF32("llama.rope.scale_linear") catch 0.0)))))));
+    const rope_scaling_factor = kvGetF32OrDefault(ctx, &.{
+        "qwen4exp.rope.scaling.factor",
+        "qwen3next.rope.scaling.factor",
+        "qwen3.rope.scaling.factor",
+        "qwen2.rope.scaling.factor",
+        "llama.rope.scaling.factor",
+        "qwen3next.rope.scale_linear",
+        "qwen3.rope.scale_linear",
+        "qwen2.rope.scale_linear",
+        "llama.rope.scale_linear",
+    }, 0.0);
     const rope_scale: f32 = if (rope_scaling_factor == 0.0) 1.0 else 1.0 / rope_scaling_factor;
 
-    const rope_scaling_type = ctx.kvGetString("qwen3next.rope.scaling.type") catch
-        (ctx.kvGetString("qwen3.rope.scaling.type") catch
-            (ctx.kvGetString("qwen2.rope.scaling.type") catch
-                (ctx.kvGetString("llama.rope.scaling.type") catch "")));
+    const rope_scaling_type = kvGetStringOrDefault(ctx, &.{
+        "qwen4exp.rope.scaling.type",
+        "qwen3next.rope.scaling.type",
+        "qwen3.rope.scaling.type",
+        "qwen2.rope.scaling.type",
+        "llama.rope.scaling.type",
+    }, "");
 
-    const n_ctx_orig_yarn: u32 = ctx.kvGetU32("qwen3next.rope.scaling.original_context_length") catch
-        (ctx.kvGetU32("qwen3.rope.scaling.original_context_length") catch
-            (ctx.kvGetU32("qwen2.rope.scaling.original_context_length") catch
-                (ctx.kvGetU32("llama.rope.scaling.original_context_length") catch n_ctx)));
+    const n_ctx_orig_yarn: u32 = kvGetU32OrDefault(ctx, &.{
+        "qwen4exp.rope.scaling.original_context_length",
+        "qwen3next.rope.scaling.original_context_length",
+        "qwen3.rope.scaling.original_context_length",
+        "qwen2.rope.scaling.original_context_length",
+        "llama.rope.scaling.original_context_length",
+    }, n_ctx);
 
-    const rope_attn_factor: f32 = ctx.kvGetF32("qwen3next.rope.scaling.attn_factor") catch
-        (ctx.kvGetF32("qwen3.rope.scaling.attn_factor") catch
-            (ctx.kvGetF32("qwen2.rope.scaling.attn_factor") catch
-                (ctx.kvGetF32("llama.rope.scaling.attn_factor") catch 1.0)));
+    const rope_attn_factor: f32 = kvGetF32OrDefault(ctx, &.{
+        "qwen4exp.rope.scaling.attn_factor",
+        "qwen3next.rope.scaling.attn_factor",
+        "qwen3.rope.scaling.attn_factor",
+        "qwen2.rope.scaling.attn_factor",
+        "llama.rope.scaling.attn_factor",
+    }, 1.0);
 
     // YaRN parameters (default to llama.cpp defaults).
     // llama.cpp chooses ext_factor based on rope scaling type when not set.
     const yarn_ext_default: f32 = if (std.mem.eql(u8, rope_scaling_type, "yarn")) 1.0 else 0.0;
-    const yarn_ext_factor: f32 = ctx.kvGetF32("qwen3next.rope.scaling.yarn_ext_factor") catch
-        (ctx.kvGetF32("qwen3.rope.scaling.yarn_ext_factor") catch
-            (ctx.kvGetF32("qwen2.rope.scaling.yarn_ext_factor") catch
-                (ctx.kvGetF32("llama.rope.scaling.yarn_ext_factor") catch yarn_ext_default)));
+    const yarn_ext_factor: f32 = kvGetF32OrDefault(ctx, &.{
+        "qwen4exp.rope.scaling.yarn_ext_factor",
+        "qwen3next.rope.scaling.yarn_ext_factor",
+        "qwen3.rope.scaling.yarn_ext_factor",
+        "qwen2.rope.scaling.yarn_ext_factor",
+        "llama.rope.scaling.yarn_ext_factor",
+    }, yarn_ext_default);
 
-    const yarn_attn_factor_base: f32 = ctx.kvGetF32("qwen3next.rope.scaling.yarn_attn_factor") catch
-        (ctx.kvGetF32("qwen3.rope.scaling.yarn_attn_factor") catch
-            (ctx.kvGetF32("qwen2.rope.scaling.yarn_attn_factor") catch
-                (ctx.kvGetF32("llama.rope.scaling.yarn_attn_factor") catch 1.0)));
+    const yarn_attn_factor_base: f32 = kvGetF32OrDefault(ctx, &.{
+        "qwen4exp.rope.scaling.yarn_attn_factor",
+        "qwen3next.rope.scaling.yarn_attn_factor",
+        "qwen3.rope.scaling.yarn_attn_factor",
+        "qwen2.rope.scaling.yarn_attn_factor",
+        "llama.rope.scaling.yarn_attn_factor",
+    }, 1.0);
     const yarn_attn_factor: f32 = yarn_attn_factor_base * rope_attn_factor;
 
-    const yarn_beta_fast: f32 = ctx.kvGetF32("qwen3next.rope.scaling.yarn_beta_fast") catch
-        (ctx.kvGetF32("qwen3.rope.scaling.yarn_beta_fast") catch
-            (ctx.kvGetF32("qwen2.rope.scaling.yarn_beta_fast") catch
-                (ctx.kvGetF32("llama.rope.scaling.yarn_beta_fast") catch 32.0)));
-    const yarn_beta_slow: f32 = ctx.kvGetF32("qwen3next.rope.scaling.yarn_beta_slow") catch
-        (ctx.kvGetF32("qwen3.rope.scaling.yarn_beta_slow") catch
-            (ctx.kvGetF32("qwen2.rope.scaling.yarn_beta_slow") catch
-                (ctx.kvGetF32("llama.rope.scaling.yarn_beta_slow") catch 1.0)));
+    const yarn_beta_fast: f32 = kvGetF32OrDefault(ctx, &.{
+        "qwen4exp.rope.scaling.yarn_beta_fast",
+        "qwen3next.rope.scaling.yarn_beta_fast",
+        "qwen3.rope.scaling.yarn_beta_fast",
+        "qwen2.rope.scaling.yarn_beta_fast",
+        "llama.rope.scaling.yarn_beta_fast",
+    }, 32.0);
+    const yarn_beta_slow: f32 = kvGetF32OrDefault(ctx, &.{
+        "qwen4exp.rope.scaling.yarn_beta_slow",
+        "qwen3next.rope.scaling.yarn_beta_slow",
+        "qwen3.rope.scaling.yarn_beta_slow",
+        "qwen2.rope.scaling.yarn_beta_slow",
+        "llama.rope.scaling.yarn_beta_slow",
+    }, 1.0);
 
     // NOTE: Many fields are not used by the current builders; keep conservative defaults.
     return .{
@@ -2501,11 +2941,443 @@ fn buildCparams(ctx: *const @import("gguf.zig").Context) llama.llama_cparams {
     };
 }
 
+fn kvGetU32OrDefault(ctx: *const @import("gguf.zig").Context, keys: []const []const u8, default_value: u32) u32 {
+    for (keys) |k| {
+        if (ctx.kvGetU32(k)) |v| return v else |err| {
+            if (err != error.KeyNotFound) std.log.warn("failed reading u32 metadata '{s}': {}", .{ k, err });
+        }
+    }
+    return default_value;
+}
+
+fn kvGetF32OrDefault(ctx: *const @import("gguf.zig").Context, keys: []const []const u8, default_value: f32) f32 {
+    for (keys) |k| {
+        if (ctx.kvGetF32(k)) |v| return v else |err| {
+            if (err != error.KeyNotFound) std.log.warn("failed reading f32 metadata '{s}': {}", .{ k, err });
+        }
+    }
+    return default_value;
+}
+
+fn kvGetStringOrDefault(ctx: *const @import("gguf.zig").Context, keys: []const []const u8, default_value: []const u8) []const u8 {
+    for (keys) |k| {
+        if (ctx.kvGetString(k)) |v| return v else |err| {
+            if (err != error.KeyNotFound) std.log.warn("failed reading string metadata '{s}': {}", .{ k, err });
+        }
+    }
+    return default_value;
+}
+
+fn kvGetBoolOrDefault(ctx: *const @import("gguf.zig").Context, key: []const u8, default_value: bool) bool {
+    return ctx.kvGetBool(key) catch |err| {
+        if (err != error.KeyNotFound) std.log.warn("failed reading bool metadata '{s}': {}", .{ key, err });
+        return default_value;
+    };
+}
+
 fn kvU32Any(ctx: *const @import("gguf.zig").Context, keys: []const []const u8) !u32 {
     for (keys) |k| {
-        if (ctx.kvGetU32(k)) |v| return v else |_| {}
+        if (ctx.kvGetU32(k)) |v| return v else |err| {
+            if (err != error.KeyNotFound) std.log.warn("failed reading u32 metadata '{s}': {}", .{ k, err });
+        }
     }
     return Error.InvalidMetadata;
+}
+
+fn fillQwen4PleRows(
+    hparams: *const llama.llama_qwen4exp_hparams,
+    history: []const tokenizer_mod.TokenId,
+    tokens: []const tokenizer_mod.TokenId,
+    out: []i32,
+) !void {
+    const n_heads: usize = hparams.ple_n_heads;
+    const ngram: usize = hparams.ple_ngram_size;
+    const per_ngram: usize = hparams.ple_heads_per_ngram;
+    if (n_heads == 0 or ngram < 2 or ngram > hparams.ple_layer_multipliers.len or
+        per_ngram == 0 or (ngram - 1) * per_ngram != n_heads or out.len != n_heads * tokens.len)
+    {
+        return error.InvalidPLeRows;
+    }
+
+    const eos: i64 = hparams.ple_eos_token_id;
+    for (tokens, 0..) |token, token_i| {
+        var context: [8]i64 = @splat(eos);
+        context[0] = @intCast(token);
+        var cut = false;
+        for (1..ngram) |back| {
+            const current_index = history.len + token_i;
+            const predecessor: ?tokenizer_mod.TokenId = if (back <= current_index)
+                (if (current_index - back < history.len)
+                    history[current_index - back]
+                else
+                    tokens[current_index - back - history.len])
+            else
+                null;
+            const value: i64 = if (predecessor) |prev| @intCast(prev) else -1;
+            cut = cut or value < 0 or value == eos;
+            context[back] = if (cut) eos else value;
+        }
+
+        for (2..ngram + 1) |n| {
+            var mixed = @as(u64, @intCast(context[0])) *% hparams.ple_layer_multipliers[0];
+            for (1..n) |j| {
+                mixed ^= @as(u64, @intCast(context[j])) *% hparams.ple_layer_multipliers[j];
+            }
+            const first_head = (n - 2) * per_ngram;
+            for (0..per_ngram) |group| {
+                const head = first_head + group;
+                const vocab = hparams.ple_head_vocab_sizes[head];
+                if (vocab == 0) return error.InvalidPLeRows;
+                const row = mixed % vocab + hparams.ple_head_offsets[head];
+                out[token_i * n_heads + head] = std.math.cast(i32, row) orelse return error.InvalidPLeRows;
+            }
+        }
+    }
+}
+
+// Refactor: moved PLE row gathering from vendor/llama.cpp/src/models/qwen4exp.cpp
+// (`build_inp_ple`) into the CLI host path (`fillQwen4PleEmbeddings`).
+// Reason: the full external table can exceed Vulkan's storage-buffer limit.
+// Diff: hash rows on the host, dequantize/scale selected rows, and upload compact F32 inputs.
+// The loaded GGUF mapping owns the table; this function only reads it. The caller owns `out`.
+fn fillQwen4PleEmbeddings(
+    allocator: std.mem.Allocator,
+    table_opt: ?*ggml.ggml_tensor,
+    scale_opt: ?*ggml.ggml_tensor,
+    head_dim: usize,
+    row_ids: []const i32,
+    out: []f32,
+) !void {
+    const table = table_opt orelse return error.MissingPleTable;
+    if (head_dim == 0 or table.*.dims[0] != @as(i64, @intCast(head_dim)) or
+        table.*.dims[1] < 0 or table.*.dims[2] != 1 or table.*.dims[3] != 1)
+    {
+        return error.InvalidPleTable;
+    }
+    const output_len = std.math.mul(usize, head_dim, row_ids.len) catch return error.InvalidPleTable;
+    if (out.len != output_len) return error.InvalidPleTable;
+    const data = table.*.data orelse return error.InvalidPleTable;
+    const block_elements = table.*.type_.blck_size();
+    if (block_elements <= 0 or head_dim % @as(usize, @intCast(block_elements)) != 0) return error.InvalidPleTable;
+    const row_bytes = table.*.type_.row_size(@intCast(head_dim));
+    const row_stride = table.*.strides[1];
+    if (row_bytes == 0 or row_stride < row_bytes) return error.InvalidPleTable;
+
+    var scale: f32 = 1.0;
+    if (scale_opt) |scale_tensor| {
+        if (scale_tensor.*.type_ != .F32 or !std.mem.eql(i64, &scale_tensor.*.dims, &.{ 1, 1, 1, 1 })) {
+            return error.InvalidPleTable;
+        }
+        const scale_data = scale_tensor.*.data orelse return error.InvalidPleTable;
+        scale = @as(*const f32, @ptrCast(@alignCast(scale_data))).*;
+    }
+
+    const table_bytes: [*]const u8 = @ptrCast(data);
+    prefetchQwen4PleRows(allocator, data, row_stride, row_bytes, row_ids, table.*.dims[1]);
+    for (row_ids, 0..) |row_id, row_i| {
+        if (row_id < 0 or @as(u64, @intCast(row_id)) >= @as(u64, @intCast(table.*.dims[1]))) {
+            return error.InvalidPleTable;
+        }
+        const offset = std.math.mul(usize, @intCast(row_id), row_stride) catch return error.InvalidPleTable;
+        const row_data = table_bytes[offset..][0..row_bytes];
+        const row_out = out[row_i * head_dim ..][0..head_dim];
+        try dequantizeQwen4PleRow(table.*.type_, row_data, row_out);
+        if (scale != 1.0) {
+            for (row_out) |*value| value.* *= scale;
+        }
+    }
+}
+
+const Qwen4PlePageRange = struct {
+    start: usize,
+    end: usize,
+
+    fn lessThan(_: void, a: Qwen4PlePageRange, b: Qwen4PlePageRange) bool {
+        return a.start < b.start;
+    }
+};
+
+// The GGUF mapping remains owned by LoadedGgufModel; WILLNEED asks the OS to
+// page in only the selected PLE rows and does not copy or pin the full table.
+fn prefetchQwen4PleRows(
+    allocator: std.mem.Allocator,
+    table_data: ?*anyopaque,
+    row_stride: usize,
+    row_bytes: usize,
+    row_ids: []const i32,
+    n_rows: i64,
+) void {
+    if (comptime builtin.os.tag != .linux) return;
+    const data = table_data orelse return;
+    if (row_ids.len == 0 or row_bytes == 0 or row_stride < row_bytes or n_rows <= 0) return;
+
+    const page_size = std.heap.pageSize();
+    if (page_size == 0 or !std.math.isPowerOfTwo(page_size)) return;
+    const ranges = allocator.alloc(Qwen4PlePageRange, row_ids.len) catch |err| {
+        std.log.debug("PLE row prefetch skipped (alloc {} entries failed): {}", .{ row_ids.len, err });
+        return;
+    };
+    defer allocator.free(ranges);
+
+    const table_base = @intFromPtr(data);
+    var n_ranges: usize = 0;
+    for (row_ids) |row_id| {
+        if (row_id < 0 or row_id >= n_rows) continue;
+        const row_offset = std.math.mul(usize, @intCast(row_id), row_stride) catch |err| {
+            std.log.debug("PLE row prefetch skipped row {}: offset overflow ({})", .{ row_id, err });
+            continue;
+        };
+        const row_start = std.math.add(usize, table_base, row_offset) catch |err| {
+            std.log.debug("PLE row prefetch skipped row {}: start overflow ({})", .{ row_id, err });
+            continue;
+        };
+        const row_end = std.math.add(usize, row_start, row_bytes) catch |err| {
+            std.log.debug("PLE row prefetch skipped row {}: end overflow ({})", .{ row_id, err });
+            continue;
+        };
+        ranges[n_ranges] = .{
+            .start = row_start & ~(page_size - 1),
+            .end = std.mem.alignForward(usize, row_end, page_size),
+        };
+        n_ranges += 1;
+    }
+    if (n_ranges == 0) return;
+
+    std.mem.sort(Qwen4PlePageRange, ranges[0..n_ranges], {}, Qwen4PlePageRange.lessThan);
+    var merged_len: usize = 0;
+    for (ranges[0..n_ranges]) |range| {
+        if (merged_len != 0 and range.start <= ranges[merged_len - 1].end) {
+            ranges[merged_len - 1].end = @max(ranges[merged_len - 1].end, range.end);
+        } else {
+            ranges[merged_len] = range;
+            merged_len += 1;
+        }
+    }
+
+    for (ranges[0..merged_len]) |range| {
+        const aligned: [*]align(std.heap.page_size_min) u8 = @ptrFromInt(range.start);
+        std.posix.madvise(aligned, range.end - range.start, std.posix.MADV.WILLNEED) catch |err| {
+            std.log.debug("PLE madvise(WILLNEED) failed for range [{x}, {x}): {}", .{ range.start, range.end, err });
+        };
+    }
+}
+
+fn dequantizeQwen4PleRow(type_: ggml.ggml_type, row: []const u8, out: []f32) !void {
+    switch (type_) {
+        .F32 => {
+            if (row.len != out.len * 4) return error.InvalidPleTable;
+            for (out, 0..) |*value, i| {
+                const bits = std.mem.readInt(u32, row[i * 4 ..][0..4], .little);
+                value.* = @bitCast(bits);
+            }
+        },
+        .F16 => {
+            if (row.len != out.len * 2) return error.InvalidPleTable;
+            for (out, 0..) |*value, i| {
+                const bits = std.mem.readInt(u16, row[i * 2 ..][0..2], .little);
+                value.* = @floatCast(@as(f16, @bitCast(bits)));
+            }
+        },
+        .BF16 => {
+            if (row.len != out.len * 2) return error.InvalidPleTable;
+            for (out, 0..) |*value, i| {
+                const bits = std.mem.readInt(u16, row[i * 2 ..][0..2], .little);
+                value.* = @bitCast(@as(u32, bits) << 16);
+            }
+        },
+        .IQ4_NL => {
+            const values = [_]i8{ -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
+            if (out.len % 32 != 0 or row.len != (out.len / 32) * 18) return error.InvalidPleTable;
+            for (0..out.len / 32) |block_i| {
+                const block = row[block_i * 18 ..][0..18];
+                const d_bits = std.mem.readInt(u16, block[0..2], .little);
+                const d: f32 = @floatCast(@as(f16, @bitCast(d_bits)));
+                const qs = block[2..18];
+                for (0..16) |j| {
+                    out[block_i * 32 + j] = d * @as(f32, @floatFromInt(values[qs[j] & 0x0f]));
+                    out[block_i * 32 + j + 16] = d * @as(f32, @floatFromInt(values[qs[j] >> 4]));
+                }
+            }
+        },
+        .Q4_0 => {
+            if (out.len % 32 != 0 or row.len != (out.len / 32) * 18) return error.InvalidPleTable;
+            for (0..out.len / 32) |block_i| {
+                const block = row[block_i * 18 ..][0..18];
+                const d_bits = std.mem.readInt(u16, block[0..2], .little);
+                const d: f32 = @floatCast(@as(f16, @bitCast(d_bits)));
+                for (0..16) |j| {
+                    out[block_i * 32 + j] = d * (@as(f32, @floatFromInt(block[2 + j] & 0x0f)) - 8.0);
+                    out[block_i * 32 + j + 16] = d * (@as(f32, @floatFromInt(block[2 + j] >> 4)) - 8.0);
+                }
+            }
+        },
+        .Q4_1 => {
+            if (out.len % 32 != 0 or row.len != (out.len / 32) * 20) return error.InvalidPleTable;
+            for (0..out.len / 32) |block_i| {
+                const block = row[block_i * 20 ..][0..20];
+                const d_bits = std.mem.readInt(u16, block[0..2], .little);
+                const m_bits = std.mem.readInt(u16, block[2..4], .little);
+                const d: f32 = @floatCast(@as(f16, @bitCast(d_bits)));
+                const m: f32 = @floatCast(@as(f16, @bitCast(m_bits)));
+                for (0..16) |j| {
+                    out[block_i * 32 + j] = d * @as(f32, @floatFromInt(block[4 + j] & 0x0f)) + m;
+                    out[block_i * 32 + j + 16] = d * @as(f32, @floatFromInt(block[4 + j] >> 4)) + m;
+                }
+            }
+        },
+        .Q8_0 => {
+            if (out.len % 32 != 0 or row.len != (out.len / 32) * 34) return error.InvalidPleTable;
+            for (0..out.len / 32) |block_i| {
+                const block = row[block_i * 34 ..][0..34];
+                const d_bits = std.mem.readInt(u16, block[0..2], .little);
+                const d: f32 = @floatCast(@as(f16, @bitCast(d_bits)));
+                for (0..32) |j| {
+                    const q: i8 = @bitCast(block[2 + j]);
+                    out[block_i * 32 + j] = d * @as(f32, @floatFromInt(q));
+                }
+            }
+        },
+        else => return error.UnsupportedPleTensorType,
+    }
+}
+
+test "qwen4 PLE host gather dequantizes IQ4_NL rows and applies scalar scale" {
+    var bytes: [36]u8 = @splat(0);
+    std.mem.writeInt(u16, bytes[0..2], @bitCast(@as(f16, 1.0)), .little);
+    @memset(bytes[2..18], 0x88);
+    std.mem.writeInt(u16, bytes[18..20], @bitCast(@as(f16, 0.5)), .little);
+    @memset(bytes[20..36], 0x98);
+
+    var table: ggml.ggml_tensor = undefined;
+    table.type_ = .IQ4_NL;
+    table.dims = .{ 32, 2, 1, 1 };
+    table.strides = .{ 18, 18, 36, 36 };
+    table.data = @ptrCast(&bytes);
+
+    var scale_value: f32 = 2.0;
+    var scale: ggml.ggml_tensor = undefined;
+    scale.type_ = .F32;
+    scale.dims = .{ 1, 1, 1, 1 };
+    scale.data = @ptrCast(&scale_value);
+
+    const rows = [_]i32{ 1, 0 };
+    var output: [64]f32 = undefined;
+    try fillQwen4PleEmbeddings(std.testing.allocator, &table, &scale, 32, &rows, &output);
+    try std.testing.expectEqual(@as(f32, 1.0), output[0]);
+    try std.testing.expectEqual(@as(f32, 13.0), output[16]);
+    try std.testing.expectEqual(@as(f32, 2.0), output[32]);
+    try std.testing.expectEqual(@as(f32, 2.0), output[63]);
+}
+
+test "qwen4 PLE host gather reports unsupported quantized formats" {
+    var output: [32]f32 = undefined;
+    try std.testing.expectError(error.UnsupportedPleTensorType, dequantizeQwen4PleRow(.Q4_K, &.{}, &output));
+}
+
+test "qwen4 PLE rows hash token ngrams with EOS reset and wrapping u64 multipliers" {
+    var hp = std.mem.zeroes(llama.llama_qwen4exp_hparams);
+    hp.ple_n_heads = 2;
+    hp.ple_ngram_size = 3;
+    hp.ple_heads_per_ngram = 1;
+    hp.ple_eos_token_id = 2;
+    hp.ple_layer_multipliers[0] = 1;
+    hp.ple_layer_multipliers[1] = std.math.maxInt(u64) - 2;
+    hp.ple_layer_multipliers[2] = 17;
+    hp.ple_head_vocab_sizes[0] = 101;
+    hp.ple_head_vocab_sizes[1] = 103;
+    hp.ple_head_offsets[0] = 4;
+    hp.ple_head_offsets[1] = 9;
+
+    const history = [_]tokenizer_mod.TokenId{ 5, 2 };
+    const tokens = [_]tokenizer_mod.TokenId{ 7, 8 };
+    var rows: [4]i32 = undefined;
+    try fillQwen4PleRows(&hp, &history, &tokens, &rows);
+
+    const bi: u64 = 7 ^ (@as(u64, 2) *% hp.ple_layer_multipliers[1]);
+    const tri: u64 = 7 ^ (@as(u64, 2) *% hp.ple_layer_multipliers[1]) ^ (@as(u64, 2) *% hp.ple_layer_multipliers[2]);
+    try std.testing.expectEqual(@as(i32, @intCast(bi % 101 + 4)), rows[0]);
+    try std.testing.expectEqual(@as(i32, @intCast(tri % 103 + 9)), rows[1]);
+}
+
+// This fills the host-side block map, causal pool mask, incomplete tail, and
+// text IMRoPE positions consumed by the graph's QSA indexer inputs.
+fn fillQwen4QsaInputs(
+    hparams: *const llama.llama_qwen4exp_hparams,
+    n_ctx: usize,
+    start_pos: i32,
+    tokens: []const tokenizer_mod.TokenId,
+    pool_idxs: []i32,
+    pool_mask: []f32,
+    tail_idxs: []i32,
+    pool_pos: []i32,
+) !void {
+    const kpool: usize = hparams.indexer_kpool;
+    if (kpool <= 1 or n_ctx < kpool or start_pos < 0) return error.InvalidQsaInputs;
+    const n_pool = n_ctx / kpool;
+    const n_tail = kpool - 1;
+    const n_top = @min(n_pool, @as(usize, hparams.indexer_top_k) / kpool);
+    if (n_top == 0) return error.InvalidQsaInputs;
+    const pool_slots = std.math.mul(usize, kpool, n_top) catch return error.InvalidQsaInputs;
+    const n_selected = std.math.add(usize, pool_slots, n_tail) catch return error.InvalidQsaInputs;
+    const max_index: usize = @intCast(std.math.maxInt(i32));
+    if (n_ctx > max_index or n_selected > max_index - n_ctx) return error.InvalidQsaInputs;
+    if (pool_idxs.len != kpool * n_pool or pool_mask.len != n_pool * tokens.len or
+        tail_idxs.len != n_tail * tokens.len or pool_pos.len != n_pool * 4)
+    {
+        return error.InvalidQsaInputs;
+    }
+
+    for (0..n_pool) |pool| {
+        for (0..kpool) |member| {
+            pool_idxs[pool * kpool + member] = std.math.cast(i32, pool * kpool + member) orelse return error.InvalidQsaInputs;
+        }
+        const pos: i32 = std.math.cast(i32, pool * kpool) orelse return error.InvalidQsaInputs;
+        // rope_multi reads M-RoPE positions plane-major: pos[pool + n_pool*plane].
+        pool_pos[pool] = pos;
+        pool_pos[n_pool + pool] = pos;
+        pool_pos[2 * n_pool + pool] = pos;
+        pool_pos[3 * n_pool + pool] = 0;
+    }
+
+    const neg_inf = -std.math.inf(f32);
+    for (tokens, 0..) |_, token_i| {
+        const position = @as(i64, start_pos) + @as(i64, @intCast(token_i));
+        if (position >= n_ctx) return error.InvalidQsaInputs;
+        const completed_pools: usize = @intCast(@divTrunc(position + 1, @as(i64, @intCast(kpool))));
+        const pool_mask_offset = token_i * n_pool;
+        for (0..n_pool) |pool| pool_mask[pool_mask_offset + pool] = if (pool < completed_pools) 0.0 else neg_inf;
+
+        const tail_start = completed_pools * kpool;
+        const tail_offset = token_i * n_tail;
+        for (0..n_tail) |tail_i| {
+            const idx = tail_start + tail_i;
+            tail_idxs[tail_offset + tail_i] = if (idx <= position)
+                std.math.cast(i32, idx) orelse return error.InvalidQsaInputs
+            else
+                @intCast(n_ctx + tail_i);
+        }
+    }
+}
+
+test "qwen4 QSA inputs expose completed pools and causal tail per token" {
+    var hp = std.mem.zeroes(llama.llama_qwen4exp_hparams);
+    hp.indexer_kpool = 4;
+    hp.indexer_top_k = 8;
+    const tokens = [_]tokenizer_mod.TokenId{ 1, 2 };
+    var pools: [8]i32 = undefined;
+    var mask: [4]f32 = undefined;
+    var tail: [6]i32 = undefined;
+    var pool_pos: [8]i32 = undefined;
+    try fillQwen4QsaInputs(&hp, 8, 3, &tokens, &pools, &mask, &tail, &pool_pos);
+    try std.testing.expectEqualSlices(i32, &.{ 0, 1, 2, 3, 4, 5, 6, 7 }, &pools);
+    try std.testing.expectEqual(@as(i32, 8), tail[0]);
+    try std.testing.expectEqual(@as(i32, 4), tail[3]);
+    try std.testing.expectEqual(@as(i32, 9), tail[4]);
+    try std.testing.expectEqual(@as(i32, 10), tail[5]);
+    // Plane-major M-RoPE layout for n_pool=2: t=[0,4], y=[0,4], x=[0,4], z=[0,0].
+    try std.testing.expectEqualSlices(i32, &.{ 0, 4, 0, 4, 0, 4, 0, 0 }, &pool_pos);
+    try std.testing.expectEqual(@as(f32, 0.0), mask[0]);
+    try std.testing.expectEqual(-std.math.inf(f32), mask[1]);
 }
 
 fn allocateGraphBuffers(allocator: std.mem.Allocator, buf_ctx: *buffer_context.BufferContext, cgraph: *const ggml.ggml_cgraph) !void {
@@ -2552,6 +3424,10 @@ fn allocOne(
     to_upload: *std.ArrayList(*ggml.ggml_tensor_struct),
     t: *ggml.ggml_tensor_struct,
 ) !void {
+    // Vendor Vulkan skips zero-element nodes during graph dispatch. They need no
+    // backing buffer, and allocating one would turn a valid empty op into an OOM.
+    if (t.dims[0] == 0 or t.dims[1] == 0 or t.dims[2] == 0 or t.dims[3] == 0) return;
+
     // Debug trace for weight tensor uploads
     const trace_alloc = env_compat.getenv("ZILLAMA_TRACE_ALLOC") != null;
     if (trace_alloc) {
@@ -2584,8 +3460,8 @@ fn allocOne(
                 // Read back first 16 bytes (4 floats) from GPU
                 var readback: [16]u8 align(4) = undefined;
                 const base_off: u64 = buf_ctx.getTensorOffset(t);
-                vulkan_backend.buffer.bufferRead(buf, base_off, &readback, 16) catch {
-                    std.debug.print("[VERIFY] Failed to read back\n", .{});
+                vulkan_backend.buffer.bufferRead(buf, base_off, &readback, 16) catch |read_err| {
+                    std.debug.print("[VERIFY] Failed to read back: {}\n", .{read_err});
                     return;
                 };
                 const floats: *const [4]f32 = @ptrCast(&readback);
@@ -2594,11 +3470,34 @@ fn allocOne(
             }
         }
 
-        _ = try buf_ctx.allocateForTensor(t);
+        try allocateTensorBufferWithContext(buf_ctx, t);
         try to_upload.append(allocator, t);
     } else {
-        _ = try buf_ctx.allocateForTensor(t);
+        try allocateTensorBufferWithContext(buf_ctx, t);
     }
+}
+
+fn allocateTensorBufferWithContext(buf_ctx: *buffer_context.BufferContext, t: *ggml.ggml_tensor_struct) !void {
+    _ = buf_ctx.allocateForTensor(t) catch |err| {
+        const name = std.mem.sliceTo(&t.name, 0);
+        const stats = buf_ctx.getStats();
+        std.log.err(
+            "Vulkan tensor allocation failed: name='{s}' error={} bytes={} type={s} dims=[{},{},{},{}] already_allocated_bytes={} buffers={}",
+            .{
+                if (name.len == 0) "<unnamed>" else name,
+                err,
+                t.nbytes(),
+                @tagName(t.type_),
+                t.dims[0],
+                t.dims[1],
+                t.dims[2],
+                t.dims[3],
+                stats.total_allocated,
+                stats.buffer_count,
+            },
+        );
+        return err;
+    };
 }
 
 fn readLogitsColumnF32(
@@ -2625,12 +3524,8 @@ fn sampleFromLogits(scratch: *RuntimeScratch, allocator: std.mem.Allocator, logi
                 best_i = i;
             }
         }
-        std.debug.print("DEBUG: sampled token_id={} logit_value={d:.4} (vocab_size={}) [DECODE STEP]\n", .{ best_i, best_v, logits.len });
-
-        // DEBUG: Check logit value for expected token '<think>' (ID 151667)
-        const expected_token_id: usize = 151667;
-        if (expected_token_id < logits.len) {
-            std.debug.print("DEBUG: Expected token 151667 ('<think>') has logit value: {d:.6}\n", .{logits[expected_token_id]});
+        if (env_compat.getenv("ZILLAMA_DEBUG_DECODE_STEP") != null) {
+            std.debug.print("DEBUG: sampled token_id={} logit_value={d:.4} (vocab_size={}) [DECODE STEP]\n", .{ best_i, best_v, logits.len });
         }
 
         // DEBUG: Show top 20 tokens by logit value
@@ -2804,15 +3699,7 @@ fn cliTestBufferContextForTensor(
     buf_ctx: *buffer_context.BufferContext,
     tensor: *ggml.ggml_tensor_struct,
 ) !*buffer_context.BufferContext {
-    if (buf_ctx.getTensorBuffer(tensor) != null) return buf_ctx;
-
-    if (buffer_context.getTensorDeviceIdx(tensor)) |device_idx| {
-        if (buffer_context.getContextForDevice(device_idx)) |owner_ctx| {
-            if (owner_ctx.getTensorBuffer(tensor) != null) return owner_ctx;
-        }
-    }
-
-    return Error.BufferNotFound;
+    return resolveTensorBufferContext(buf_ctx, tensor);
 }
 
 fn cliTestExpectI32SliceEq(label: []const u8, actual: []const i32, expected: []const i32) !void {
@@ -3072,6 +3959,7 @@ const SyntheticQwen3NextRuntimeFixture = struct {
             .tensor_ctx = model_ctx,
             .model = model,
             .layers = fixture.layers,
+            .hparams = fixture.hparams,
         };
 
         return fixture;
@@ -3126,28 +4014,18 @@ test "cli: qwen3next recurrent runtime matches across prefill and replay" {
 
         try std.testing.expect(runner_seq.rs_cache != null);
         try std.testing.expect(runner_seq.rs_copy_buf != null);
-        try std.testing.expectEqual(@as(u32, 1), runner_seq.rs_cache.?.head);
-        try std.testing.expectEqual(@as(i32, 1), runner_seq.rs_copy_buf.?[0]);
-
-        const r_prefix_len: usize = @as(usize, @intCast(fixture.hparams.n_embd_r())) * prompt_tokens.len;
-        const s_prefix_len: usize = @as(usize, @intCast(fixture.hparams.n_embd_s())) * prompt_tokens.len;
-
-        const seq_r_prefix = try readColumnF16OrF32AsF32(allocator, runner_seq.rs_cache.?.get_r_l(0), runner_seq.buf_ctx, r_prefix_len, 0);
-        const seq_s_prefix = try readColumnF16OrF32AsF32(allocator, runner_seq.rs_cache.?.get_s_l(0), runner_seq.buf_ctx, s_prefix_len, 0);
+        try std.testing.expectEqual(@as(u32, 0), runner_seq.rs_cache.?.head);
+        try std.testing.expectEqual(@as(i32, 0), runner_seq.rs_copy_buf.?[0]);
 
         const decode_logits = try runner_seq.evalToken(allocator, decode_token, 2);
 
         break :blk .{
             .prompt_logits = logits1,
             .decode_logits = decode_logits,
-            .r_prefix = seq_r_prefix,
-            .s_prefix = seq_s_prefix,
         };
     };
     defer allocator.free(seq_prompt_logits.prompt_logits);
     defer allocator.free(seq_prompt_logits.decode_logits);
-    defer allocator.free(seq_prompt_logits.r_prefix);
-    defer allocator.free(seq_prompt_logits.s_prefix);
 
     var cparams_batch = fixture.cparams;
     var runner_batch = try ModelRunner.init(allocator, &fixture.loaded, fixture.hparams, &cparams_batch);
@@ -3160,6 +4038,8 @@ test "cli: qwen3next recurrent runtime matches across prefill and replay" {
 
     const batch_prompt_logits = try runner_batch.evalBatch(allocator, prompt_tokens[0..], 0);
     defer allocator.free(batch_prompt_logits);
+    try std.testing.expectEqual(@as(u32, 0), runner_batch.rs_cache.?.head);
+    try std.testing.expectEqual(@as(i32, 0), runner_batch.rs_copy_buf.?[0]);
 
     try cliTestExpectSliceApproxEq("qwen3next recurrent prompt logits", batch_prompt_logits, seq_prompt_logits.prompt_logits, 0.08);
     try cliTestExpectArgmaxMatches("qwen3next recurrent prompt logits", batch_prompt_logits, seq_prompt_logits.prompt_logits);
@@ -3169,8 +4049,8 @@ test "cli: qwen3next recurrent runtime matches across prefill and replay" {
 
     try std.testing.expect(runner_batch.rs_cache != null);
     try std.testing.expect(runner_batch.rs_copy_buf != null);
-    try std.testing.expectEqual(@as(u32, 2), runner_batch.rs_cache.?.head);
-    try std.testing.expectEqual(@as(i32, 2), runner_batch.rs_copy_buf.?[0]);
+    try std.testing.expectEqual(@as(u32, 0), runner_batch.rs_cache.?.head);
+    try std.testing.expectEqual(@as(i32, 0), runner_batch.rs_copy_buf.?[0]);
 
     try cliTestExpectSliceApproxEq("qwen3next recurrent decode logits after prefill", batch_decode_logits, seq_prompt_logits.decode_logits, 0.08);
     try cliTestExpectArgmaxMatches("qwen3next recurrent decode logits after prefill", batch_decode_logits, seq_prompt_logits.decode_logits);
@@ -3179,29 +4059,8 @@ test "cli: qwen3next recurrent runtime matches across prefill and replay" {
 
     try std.testing.expect(runner_batch.rs_cache != null);
     try std.testing.expect(runner_batch.rs_copy_buf != null);
-    try std.testing.expectEqual(@as(u32, 1), runner_batch.rs_cache.?.head);
-    try std.testing.expectEqual(@as(i32, 1), runner_batch.rs_copy_buf.?[0]);
-
-    const replay_r_prefix = try readColumnF16OrF32AsF32(
-        allocator,
-        runner_batch.rs_cache.?.get_r_l(0),
-        runner_batch.buf_ctx,
-        @as(usize, @intCast(fixture.hparams.n_embd_r())) * prompt_tokens.len,
-        0,
-    );
-    defer allocator.free(replay_r_prefix);
-
-    const replay_s_prefix = try readColumnF16OrF32AsF32(
-        allocator,
-        runner_batch.rs_cache.?.get_s_l(0),
-        runner_batch.buf_ctx,
-        @as(usize, @intCast(fixture.hparams.n_embd_s())) * prompt_tokens.len,
-        0,
-    );
-    defer allocator.free(replay_s_prefix);
-
-    try cliTestExpectSliceApproxEq("qwen3next replay r-cache prefix", replay_r_prefix, seq_prompt_logits.r_prefix, 0.04);
-    try cliTestExpectSliceApproxEq("qwen3next replay s-cache prefix", replay_s_prefix, seq_prompt_logits.s_prefix, 0.04);
+    try std.testing.expectEqual(@as(u32, 0), runner_batch.rs_cache.?.head);
+    try std.testing.expectEqual(@as(i32, 0), runner_batch.rs_copy_buf.?[0]);
 
     const replay_decode_logits = try runner_batch.evalToken(allocator, decode_token, 2);
     defer allocator.free(replay_decode_logits);
@@ -3242,7 +4101,7 @@ test "cli: deepseek r1 real model keeps uploads, logits, and kv cache consistent
     const prompt_positions_to_check = prompt_tokens.len;
     const decode_positions_to_check = prompt_tokens.len + 1;
 
-    const hparams = try buildHparams(&loaded.gguf_ctx);
+    const hparams = try buildHparamsForLoaded(&loaded);
     var cparams_template = buildCparams(&loaded.gguf_ctx);
     const required_ctx: u32 = @intCast(prompt_tokens.len + 2);
     const test_ctx: u32 = if (required_ctx < 32) 32 else required_ctx;

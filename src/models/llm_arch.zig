@@ -29,6 +29,9 @@ pub const llm_arch = enum(c_int) {
     LLM_ARCH_QWEN3NEXT,
     LLM_ARCH_QWEN3VL,
     LLM_ARCH_QWEN3VLMOE,
+    // The explicit vendor tag value accounts for newer architecture tags
+    // inserted upstream before Qwen4 while preserving the mirrored C value.
+    LLM_ARCH_QWEN4EXP = 40,
     LLM_ARCH_PHI2,
     LLM_ARCH_PHI3,
     LLM_ARCH_PHIMOE,
