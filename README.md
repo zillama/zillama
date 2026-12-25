@@ -1,169 +1,163 @@
-# Zillama Documentation Index
+# Zillama
 
-Quick navigation to project documentation.
+An experimental LLM inference runtime written in Zig, powered by the Vulkan backend from `ggml-zig`.
 
----
+> **Status: Proof of Concept (PoC)**
+> Zillama is an active, early-stage port and is **not production-ready**. APIs, model coverage, performance, and CLI behavior are still evolving, and many architecture builders remain partial or untested.
 
-## 🚀 Start Here
+## Highlights
 
-**[docs/progress/vulkan-progress.md](docs/progress/vulkan-progress.md)** - **Complete Vulkan backend status and progress**
-- Executive summary
-- All phases (1-19) consolidated
-- Performance metrics (2-2.5x expected speedup)
-- Architecture overview
-- Next steps (Phase 20+)
+- **Pure Zig runtime** (`0.17.1+`) consuming the `ggml` module from a sibling `ggml-zig` checkout.
+- **Vulkan GPU execution** with multi-device visibility controlled via `GGML_VK_VISIBLE_DEVICES` and optional autotuning (`--vulkan-autotune` / `GGML_VK_AUTOTUNE=1`).
+- **GGUF model loading**, including multi-shard / PLE extra shard support via repeatable `--ple` / `--shard` flags.
+- **Minimal CLI** with GGUF inspection (`gguf-inspect`), load verification (`load`), and single-prompt or interactive text generation (`cli`).
+- **Broad skeleton of model graph builders** under `src/models/arch/` (transformer, MoE, SSM, embedding, and legacy families) at varying stages of completion.
+- **GPT-2 BPE tokenizer** driven by GGUF tokenizer metadata, with automatic and explicit chat-template wrapping (`--chat`, `--no-chat`, `--chatml`).
 
----
+## Tested Models
 
-## 📖 Active Documentation
+Only the following models have been tested so far:
 
-### Core Guidelines
-- **[AGENTS.md](AGENTS.md)** - Copilot porting rules and Zig best practices
+- **DeepSeek-R1**
+- **Qwen 4 (`qwen4exp`)**
 
-### Testing
-- **[docs/TESTING.md](docs/TESTING.md)** - Test infrastructure and procedures
+Other architecture files in `src/models/arch/` should be treated as experimental/untested until verified individually.
 
-### Shader System
-- **[docs/SHADER_USAGE_GUIDE.md](docs/SHADER_USAGE_GUIDE.md)** - How to use shaders
-- **[docs/SHADER_QUICK_REFERENCE.md](docs/SHADER_QUICK_REFERENCE.md)** - Quick shader reference
-- **[docs/completed/shaders.md](docs/completed/shaders.md)** - Completed shader integration summary
+## Benchmarks
 
-### Implementation Details
-- **[docs/completed/vulkan.md](docs/completed/vulkan.md)** - Completed Vulkan backend summary
-- **[docs/completed/refactors.md](docs/completed/refactors.md)** - Completed refactors & cleanup summary
+No benchmarks have been published yet.
 
----
+## Requirements
 
-## 📦 Archive
+- **Zig** `0.17.1` or newer
+- **Sibling `ggml-zig` checkout** located at `../ggml-zig` (configured in `build.zig.zon`)
+- **libc** (used for dynamic library loading and Vulkan integration)
+- **Working Vulkan runtime/driver** for GPU execution and Vulkan-backed tests
 
-**[docs/completed/README.md](docs/completed/README.md)** - Completed summaries + link to legacy details
-- Phase 1-20 detailed reports
-- Fusion implementation milestones
-- Backend integration history
-- Validation reports
+## Quick Start
 
----
+Clone `ggml-zig` alongside `zillama`, then build:
 
-## 🏗️ Project Structure
-
-```
-zillama/
-├── src/
-│   ├── main.zig                 # Entry point
-│   ├── llama.zig                # LLaMA model interface
-│   ├── error.zig                # Error types
-│   ├── graph.zig                # Graph utilities
-│   │
-│   ├── ggml/
-│   │   ├── ggml.zig             # GGML core
-│   │   ├── backend.zig          # Backend interface
-│   │   ├── tensor.zig           # Tensor operations
-│   │   ├── graph.zig            # Graph execution
-│   │   │
-│   │   └── backends/
-│   │       └── vulkan.zig       # Vulkan backend (17,147 lines)
-│   │           ├── backend.zig
-│   │           ├── device.zig
-│   │           ├── pipeline/
-│   │           ├── compute/
-│   │           ├── fusion/
-│   │           └── shaders/generated/  # 21 SPIR-V files
-│   │
-│   └── models/
-│       ├── llm_arch.zig         # LLM architecture definitions
-│       ├── builder.zig          # Model builder
-│       ├── gpt2.zig             # GPT-2 implementation
-│       ├── qwen3.zig            # Qwen3 implementation
-│       └── afmoe.zig            # AfMoE implementation
-│
-├── tests/
-│   └── fusion_test.zig          # Fusion correctness & performance tests
-│
-├── vendor/
-│   └── llama.cpp/               # Upstream llama.cpp reference
-│       └── ggml/src/ggml-vulkan/
-│           ├── ggml-vulkan.cpp  # Source C++ implementation
-│           └── vulkan-shaders/  # SPIR-V shader files
-│
-└── zig-out/
-    └── bin/
-        └── zillama              # Compiled binary
-```
-
----
-
-## 🎯 Quick Facts
-
-| Metric | Value |
-|--------|-------|
-| **Vulkan Backend** | 17,147 lines + 1,111 lines (Phase 19) |
-| **SPIR-V Shaders** | 21 files (11 fusion + 10 base) |
-| **Fusion Patterns** | 5 active (multi-add, RMS+MUL, RMS+MUL+ROPE, ROPE+SET_ROWS, MATMUL+BIAS) |
-| **Expected Speedup** | 2-2.5x over unfused baseline |
-| **Build Status** | ✅ Passing (zero errors) |
-| **Test Coverage** | 4 fusion tests (correctness + performance) |
-
----
-
-## 🔥 Latest (Phase 19)
-
-Completed testing, async compute, and shader optimization infrastructure:
-
-1. **Testing Framework** (~300 lines)
-   - Fusion correctness tests (1e-5 tolerance)
-   - Performance benchmarks (1.8x CPU speedup measured)
-
-2. **Async Compute** (~380 lines)
-   - Multi-queue management
-   - Timeline semaphores
-   - Expected: 20-30% throughput gain
-
-3. **Shader Optimization** (~431 lines)
-   - Architecture-specific tuning (NVIDIA/AMD/Intel)
-   - Workgroup configuration
-   - Expected: 1.5-2x per-operation speedup
-
-**Status**: Infrastructure complete, ready for GPU validation! 🚀
-
----
-
-## 📚 References
-
-- **Vulkan Specification**: https://www.khronos.org/vulkan/
-- **vulkan-zig**: https://github.com/Snektron/vulkan-zig
-- **llama.cpp**: https://github.com/ggerganov/llama.cpp
-- **Zig Language**: https://ziglang.org/
-
----
-
-## 🛠️ Development
-
-### Build
-```bash
+```sh
+git clone https://github.com/zillama/ggml-zig.git ../ggml-zig
 zig build
 ```
 
-### Test
-```bash
-zig build test
+The compiled binary is installed to `zig-out/bin/zillama`.
+
+Show CLI help:
+
+```sh
+zig build run -- --help
 ```
 
-The root package now delegates Vulkan dependency ownership to `ggml_zig`. If you need to debug that package's own Vulkan suites, do it from `ggml_zig` itself rather than through zillama's build graph.
+## Usage
 
-```bash
-zig build test-e2e
+### Inspect GGUF metadata
+
+```sh
+./zig-out/bin/zillama gguf-inspect --model /path/to/model.gguf
 ```
 
-### Run
-```bash
-./zig-out/bin/zillama
+### Load and verify model tensors
+
+```sh
+./zig-out/bin/zillama load --model /path/to/model.gguf
 ```
 
-### Clean
-```bash
-zig build clean
+### Run a prompt
+
+```sh
+./zig-out/bin/zillama cli \
+  --model /path/to/model.gguf \
+  --prompt "Hello, who are you?" \
+  --n-predict 64 \
+  --verbose
 ```
 
----
+### Multi-shard / PLE models (e.g. Qwen 4)
 
-For complete Vulkan backend status, see **[docs/progress/vulkan-progress.md](docs/progress/vulkan-progress.md)**.
+Pass additional shards with `--ple` or `--shard` (comma-separated or repeatable):
+
+```sh
+./zig-out/bin/zillama cli \
+  --model /path/to/model-00001.gguf \
+  --shard /path/to/model-00002.gguf \
+  --prompt "Explain attention in one paragraph."
+```
+
+### Interactive mode
+
+```sh
+./zig-out/bin/zillama cli --model /path/to/model.gguf --interactive
+```
+
+### Common options and environment variables
+
+| Option / Env Var | Description |
+| --- | --- |
+| `--model <path>` | Path to the primary GGUF file |
+| `--ple, --shard <paths>` | Extra GGUF shards (comma-separated, repeatable) |
+| `--prompt <text>` | Initial prompt (required unless `--interactive`) |
+| `--interactive` | Read prompts from stdin (REPL mode) |
+| `--chat` / `--no-chat` | Force or disable automatic wrapping via `tokenizer.chat_template` |
+| `--chatml` | Wrap prompts using ChatML (`<\|im_start\|>...<\|im_end\|>`) |
+| `--n-predict <n>` | Maximum tokens to generate (default `64`) |
+| `--n-ctx <n>` / `ZILLAMA_N_CTX` | Cap KV cache context length (default `4096`, `0` = model default) |
+| `--prefill-max-tokens <n>` / `ZILLAMA_PREFILL_MAX_TOKENS` | Prompt prefill chunk size (default `512`) |
+| `--temp <f>` | Sampling temperature (default `0.8`) |
+| `--top-k <n>` | Top-k sampling (default `40`) |
+| `--top-p <f>` | Top-p sampling (default `0.95`) |
+| `--seed <u64>` | RNG seed (default `0`) |
+| `--dump-tokens` | Print prompt and generated token IDs |
+| `--verbose` | Print timing summary |
+| `--vulkan-autotune` / `GGML_VK_AUTOTUNE=1` | Enable Vulkan autotuning |
+| `GGML_VK_VISIBLE_DEVICES` | Control visible Vulkan device ordering/selection |
+
+## Build & Test Targets
+
+| Command | Description |
+| --- | --- |
+| `zig build` | Build `zillama`, `model_port_status`, and `gpu_bench` into `zig-out/bin/` |
+| `zig build run -- <args>` | Build and run the `zillama` CLI |
+| `zig build test` | Run core module, CLI, multi-GPU, and permute tests |
+| `zig build test -Dtest-filter=<substr>` | Run tests matching `<substr>` |
+| `zig build test-fusion-reference` | Run CPU-only fusion algebra reference tests |
+| `zig build bench` | Run fusion and GPU benchmark targets (WIP; no published results) |
+| `zig build model-port-status` | Report model builder and dispatch coverage |
+
+> Note: Some tests require a visible Vulkan device and/or local GGUF model files. On environments where the default Zig cache location is restricted, prefix commands with `ZIG_GLOBAL_CACHE_DIR=.zig-global-cache ZIG_LOCAL_CACHE_DIR=.zig-cache`.
+
+## Project Layout
+
+```text
+.
+├── build.zig           # Build graph, test lanes, and helper tools
+├── build.zig.zon       # Package metadata (v0.0.1, Zig >= 0.17.1, ../ggml-zig)
+├── src/
+│   ├── main.zig        # CLI entry point and argument parsing
+│   ├── cli.zig         # Interactive runner, prefill/decode loop, sampling
+│   ├── gguf.zig        # GGUF parser
+│   ├── model_loader_gguf.zig  # GGUF & multi-shard tensor loader
+│   ├── llama.zig       # Model types and graph builder dispatch
+│   ├── graph.zig       # Shared graph-building helpers
+│   ├── kv_cache.zig    # Transformer KV cache
+│   ├── recurrent_cache.zig    # Recurrent / PLE / index state cache
+│   ├── hybrid_cache.zig       # Combined KV + recurrent cache
+│   ├── tokenizer.zig          # Tokenizer dispatch
+│   ├── tokenizer_gpt2.zig     # GPT-2 BPE tokenizer
+│   └── models/         # Architecture enums and graph builders
+├── tests/              # Multi-GPU, permute, fusion, and GPU bench tests
+└── tools/              # model_port_status helper
+```
+
+## Known Limitations
+
+- Proof-of-concept status: expect bugs, missing ops, and incomplete parity across non-tested architectures.
+- Only the GPT-2 BPE tokenizer path is implemented.
+- External `../ggml-zig` checkout is required (not yet published as a standalone fetched dependency with URL/hash).
+- No published performance benchmarks or stability guarantees yet.
+
+## License
+
+This project is licensed under the **Mozilla Public License 2.0 (MPL-2.0)**.
